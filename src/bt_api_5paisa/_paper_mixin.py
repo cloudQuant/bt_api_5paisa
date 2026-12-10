@@ -31,6 +31,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     OrderType,
     PositionSnapshot,
+    QuantityUnit,
     TickerSnapshot,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
@@ -42,6 +43,7 @@ from bt_api_base.contracts.write_safety import (
 )
 
 from bt_api_5paisa.normalization import (
+    ALLOWED_5PAISA_QUANTITY_UNITS,
     derive_5paisa_remote_order_id,
     resolve_order_quantity_shares,
     validate_5paisa_quantity_unit,
@@ -71,6 +73,33 @@ DEFAULT_PAPER_REF_PRICES_INR: dict[str, str] = {
     "B:C:500325": "2950.00",
     "N:D:43899": "48250.00",
 }
+
+
+def _resolve_paper_shares_decimal(
+    quantity: Decimal,
+    quantity_unit: QuantityUnit,
+    spec: InstrumentSpec,
+) -> Decimal:
+    """Resolve paper order quantity to share/unit count (`lots` * `spec.lot_size`) and validate."""
+    if quantity_unit not in ALLOWED_5PAISA_QUANTITY_UNITS:
+        raise UnsupportedQuantityConversionError(
+            f"[5PAISA___STK] Unsupported quantity_unit={quantity_unit!r}"
+        )
+    if not quantity.is_finite() or quantity <= Decimal("0"):
+        raise ContractError(f"[5PAISA] Order quantity must be > 0, got {quantity!r}")
+    lot_dec = spec.lot_size if spec.lot_size > Decimal("0") else Decimal("1")
+    shares_dec = (quantity * lot_dec) if quantity_unit == "lots" else quantity
+    if shares_dec != shares_dec.to_integral_value():
+        raise ContractError(
+            f"[5PAISA] Resolved share quantity must be an integer, got {shares_dec}"
+        )
+    shares_int = int(shares_dec)
+    lot_int = max(1, int(lot_dec))
+    if shares_int <= 0 or (shares_int % lot_int) != 0:
+        raise ContractError(
+            f"[5PAISA] Share quantity {shares_int} is not a positive multiple of lot_size {lot_int}"
+        )
+    return Decimal(shares_int)
 
 
 class FivePaisaPaperExecutionMixin:
@@ -109,6 +138,25 @@ class FivePaisaPaperExecutionMixin:
         bal["locked"] -= release
         bal["free"] += release
 
+    def _resolve_paper_market_price_locked(
+        self,
+        canon_symbol: str,
+        side: OrderSide,
+    ) -> Decimal | None:
+        seeded_tk = self._tickers.get(canon_symbol)
+        if seeded_tk is not None:
+            px = (
+                (seeded_tk.ask_price or seeded_tk.last_price)
+                if side == OrderSide.BUY
+                else (seeded_tk.bid_price or seeded_tk.last_price)
+            )
+            if px is not None and px > Decimal("0"):
+                return px
+        ref_str = DEFAULT_PAPER_REF_PRICES_INR.get(canon_symbol)
+        if ref_str is not None:
+            return Decimal(ref_str)
+        return None
+
     def _apply_paper_fill_locked(
         self,
         *,
@@ -119,7 +167,10 @@ class FivePaisaPaperExecutionMixin:
     ) -> tuple[OrderSnapshot, FillSnapshot, PositionSnapshot]:
         self._paper_seq += 1
         bal = self._ensure_paper_account_locked(order.account_id)
-        notional = (fill_price * fill_qty).quantize(Decimal("0.01"))
+        spec = self.get_instrument_spec(order.symbol)
+        lot_dec = spec.lot_size if spec.lot_size > Decimal("0") else Decimal("1")
+        fill_shares = (fill_qty * lot_dec) if order.quantity_unit == "lots" else fill_qty
+        notional = (fill_price * fill_shares).quantize(Decimal("0.01"))
 
         if order.side == OrderSide.BUY:
             locked_entry = self._paper_locked_by_oid.pop(order.order_id, None)
@@ -140,10 +191,18 @@ class FivePaisaPaperExecutionMixin:
         prev_avg = fill_price
         if existing_pos is not None:
             prev_avg = existing_pos.avg_entry_price or fill_price
+            existing_qty = existing_pos.quantity
+            if existing_pos.quantity_unit != order.quantity_unit:
+                existing_shares = (
+                    existing_qty * lot_dec if existing_pos.quantity_unit == "lots" else existing_qty
+                )
+                existing_qty = (
+                    (existing_shares / lot_dec)
+                    if order.quantity_unit == "lots"
+                    else existing_shares
+                )
             signed_existing = (
-                existing_pos.quantity
-                if existing_pos.position_side != "SHORT"
-                else -existing_pos.quantity
+                existing_qty if existing_pos.position_side != "SHORT" else -existing_qty
             )
         delta = fill_qty if order.side == OrderSide.BUY else -fill_qty
         new_signed = signed_existing + delta
@@ -307,27 +366,67 @@ class FivePaisaPaperExecutionMixin:
                 error_message=str(exc),
             )
 
-        if request.price is not None and (request.price % spec.tick_size) != Decimal("0"):
+        if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+            request.price is None or not request.price.is_finite() or request.price <= Decimal("0")
+        ):
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
                 intent_id=grant.intent_id,
                 route=self.descriptor.route_key,
                 native_identity=native_id,
-                error_code="5P_INVALID_PRICE_TICK",
-                error_message=f"Price {request.price} not aligned to tick_size {spec.tick_size}",
+                error_code="5P_INVALID_ORDER_PARAM",
+                error_message=(
+                    f"Positive finite limit price is required for {request.order_type.value} orders"
+                ),
             )
 
+        if request.price is not None:
+            if not request.price.is_finite() or request.price < Decimal("0"):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="5P_INVALID_ORDER_PARAM",
+                    error_message=f"Invalid negative/non-finite price {request.price!r}",
+                )
+            if request.price > Decimal("0") and (request.price % spec.tick_size) != Decimal("0"):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="5P_INVALID_PRICE_TICK",
+                    error_message=(
+                        f"Price {request.price} not aligned to tick_size {spec.tick_size}"
+                    ),
+                )
+
         with self._lock:
-            self._paper_seq += 1
-            oid = f"PAPER-5P-{self._paper_seq:08d}"
-            boid = f"880{self._paper_seq:05d}"
             now_utc = datetime.now(UTC)
             bal = self._ensure_paper_account_locked(native_id.account_id)
             eff_qty = Decimal(shares_int) if request.quantity_unit != "lots" else request.quantity
             shares_dec = Decimal(shares_int)
 
-            if request.side == OrderSide.BUY and request.price is not None:
-                required = (request.price * shares_dec).quantize(Decimal("0.01"))
+            mkt_px: Decimal | None = None
+            if request.order_type == OrderType.MARKET:
+                mkt_px = self._resolve_paper_market_price_locked(canon, request.side)
+                if mkt_px is None:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="5P_NO_MARKET_PRICE",
+                        error_message=(
+                            f"Seed a ticker via seed_ticker() before MARKET order for {canon}"
+                        ),
+                    )
+
+            reserve_px = mkt_px if request.order_type == OrderType.MARKET else request.price
+            required: Decimal | None = None
+            if request.side == OrderSide.BUY and reserve_px is not None:
+                required = (reserve_px * shares_dec).quantize(Decimal("0.01"))
                 if bal["free"] < required:
                     return WriteOutcome(
                         status=WriteStatus.DEFINITE_REJECT,
@@ -339,6 +438,11 @@ class FivePaisaPaperExecutionMixin:
                             f"Insufficient paper INR margin: free={bal['free']} < {required}"
                         ),
                     )
+
+            self._paper_seq += 1
+            oid = f"PAPER-5P-{self._paper_seq:08d}"
+            boid = f"880{self._paper_seq:05d}"
+            if required is not None:
                 bal["free"] -= required
                 bal["locked"] += required
                 self._paper_locked_by_oid[oid] = (native_id.account_id, required)
@@ -372,21 +476,19 @@ class FivePaisaPaperExecutionMixin:
             self._paper_orders[oid] = snap
             self._paper_order_id_by_coid[(native_id.account_id, coid)] = oid
 
-            seeded_tk = self._tickers.get(canon)
             fill_ev: FillSnapshot | None = None
-            if seeded_tk is not None:
-                ask_px = seeded_tk.ask_price or seeded_tk.last_price
-                bid_px = seeded_tk.bid_price or seeded_tk.last_price
-                if request.order_type == OrderType.MARKET:
-                    mkt_px = ask_px if request.side == OrderSide.BUY else bid_px
-                    if mkt_px is not None:
-                        snap, fill_ev, _ = self._apply_paper_fill_locked(
-                            order=snap,
-                            fill_price=mkt_px,
-                            fill_qty=eff_qty,
-                            now_utc=now_utc,
-                        )
-                elif request.price is not None:
+            if request.order_type == OrderType.MARKET and mkt_px is not None:
+                snap, fill_ev, _ = self._apply_paper_fill_locked(
+                    order=snap,
+                    fill_price=mkt_px,
+                    fill_qty=eff_qty,
+                    now_utc=now_utc,
+                )
+            else:
+                seeded_tk = self._tickers.get(canon)
+                if seeded_tk is not None and request.price is not None:
+                    ask_px = seeded_tk.ask_price or seeded_tk.last_price
+                    bid_px = seeded_tk.bid_price or seeded_tk.last_price
                     if (
                         request.side == OrderSide.BUY
                         and ask_px is not None
@@ -428,6 +530,7 @@ class FivePaisaPaperExecutionMixin:
         native_id: NativeOrderIdentity,
         request: AmendOrderRequest,
     ) -> WriteOutcome:
+        fill_ev: FillSnapshot | None = None
         with self._lock:
             oid = request.order_id or (
                 self._paper_order_id_by_coid.get(
@@ -456,28 +559,77 @@ class FivePaisaPaperExecutionMixin:
                     ),
                 )
 
+            eff_unit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else existing.quantity_unit
+            )
             new_px = request.new_price if request.new_price is not None else existing.price
             new_qty = (
                 request.new_quantity if request.new_quantity is not None else existing.quantity
             )
             spec = self.get_instrument_spec(existing.symbol)
-            if new_px is not None and (new_px % spec.tick_size) != Decimal("0"):
+
+            try:
+                shares_dec = _resolve_paper_shares_decimal(new_qty, eff_unit, spec)
+            except (UnsupportedQuantityConversionError, ContractError) as exc:
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
                     intent_id=grant.intent_id,
                     route=self.descriptor.route_key,
                     native_identity=native_id,
-                    error_code="5P_INVALID_PRICE_TICK",
+                    error_code="5P_INVALID_ORDER_PARAM",
+                    error_message=str(exc),
+                )
+
+            lot_dec = spec.lot_size if spec.lot_size > Decimal("0") else Decimal("1")
+            filled_shares = (
+                existing.filled_quantity * lot_dec
+                if existing.quantity_unit == "lots"
+                else existing.filled_quantity
+            )
+            if shares_dec < filled_shares:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="5P_INVALID_ORDER_PARAM",
                     error_message=(
-                        f"Amended price {new_px} not aligned to tick_size {spec.tick_size}"
+                        f"Amended shares {shares_dec} cannot be below filled shares {filled_shares}"
                     ),
                 )
 
+            if new_px is not None:
+                if not new_px.is_finite() or new_px <= Decimal("0"):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="5P_INVALID_ORDER_PARAM",
+                        error_message=(
+                            f"Amended limit price must be > 0 and finite, got {new_px!r}"
+                        ),
+                    )
+                if (new_px % spec.tick_size) != Decimal("0"):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="5P_INVALID_PRICE_TICK",
+                        error_message=(
+                            f"Amended price {new_px} not aligned to tick_size {spec.tick_size}"
+                        ),
+                    )
+
             if existing.side == OrderSide.BUY and new_px is not None:
-                self._release_paper_order_lock_locked(existing.order_id)
                 bal = self._ensure_paper_account_locked(existing.account_id)
-                required = (new_px * new_qty).quantize(Decimal("0.01"))
-                if bal["free"] < required:
+                old_entry = self._paper_locked_by_oid.get(existing.order_id)
+                old_locked = old_entry[1] if old_entry is not None else Decimal("0")
+                required = (new_px * shares_dec).quantize(Decimal("0.01"))
+                if (bal["free"] + old_locked) < required:
                     return WriteOutcome(
                         status=WriteStatus.DEFINITE_REJECT,
                         intent_id=grant.intent_id,
@@ -486,10 +638,12 @@ class FivePaisaPaperExecutionMixin:
                         error_code="INSUFFICIENT_MARGIN",
                         error_message="Insufficient paper INR margin for amended order",
                     )
-                bal["free"] -= required
-                bal["locked"] += required
+                delta = required - old_locked
+                bal["free"] -= delta
+                bal["locked"] += delta
                 self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
 
+            now_utc = datetime.now(UTC)
             amended = OrderSnapshot(
                 route=existing.route,
                 account_id=existing.account_id,
@@ -501,19 +655,41 @@ class FivePaisaPaperExecutionMixin:
                 status=existing.status,
                 quantity=new_qty,
                 filled_quantity=existing.filled_quantity,
-                quantity_unit=(
-                    request.quantity_unit
-                    if request.quantity_unit is not None
-                    else existing.quantity_unit
-                ),
+                quantity_unit=eff_unit,
                 price=new_px,
                 avg_fill_price=existing.avg_fill_price,
                 position_effect=existing.position_effect,
                 strategy_id=existing.strategy_id,
-                updated_at_utc=datetime.now(UTC),
+                updated_at_utc=now_utc,
                 venue_extensions=dict(existing.venue_extensions),
             )
             self._paper_orders[amended.order_id] = amended
+
+            seeded_tk = self._tickers.get(amended.symbol)
+            if seeded_tk is not None and new_px is not None:
+                ask_px = seeded_tk.ask_price or seeded_tk.last_price
+                bid_px = seeded_tk.bid_price or seeded_tk.last_price
+                rem_qty = max(Decimal("0"), new_qty - existing.filled_quantity)
+                if rem_qty > Decimal("0"):
+                    if amended.side == OrderSide.BUY and ask_px is not None and new_px >= ask_px:
+                        amended, fill_ev, _ = self._apply_paper_fill_locked(
+                            order=amended,
+                            fill_price=min(new_px, ask_px),
+                            fill_qty=rem_qty,
+                            now_utc=now_utc,
+                        )
+                    elif amended.side == OrderSide.SELL and bid_px is not None and new_px <= bid_px:
+                        amended, fill_ev, _ = self._apply_paper_fill_locked(
+                            order=amended,
+                            fill_price=max(new_px, bid_px),
+                            fill_qty=rem_qty,
+                            now_utc=now_utc,
+                        )
+
+        if fill_ev is not None:
+            self._emit_event(
+                strategy_scope=fill_ev.strategy_id, payload=fill_ev, allow_coalesce=False
+            )
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,

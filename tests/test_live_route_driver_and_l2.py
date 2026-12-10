@@ -27,7 +27,7 @@ from bt_api_5paisa.typed_ports import (
     create_5paisa_market_session_port,
     create_5paisa_order_position_evidence_port,
 )
-from tests.conftest import make_mock_5paisa_feed
+from tests.conftest import load_golden_text, make_mock_5paisa_feed
 
 
 @dataclass
@@ -276,6 +276,149 @@ def test_production_write_guard_and_isolated_local_paper_resting_orders() -> Non
         assert out_c.status == WriteStatus.SENT
         assert out_c.order is not None
         assert out_c.order.status == OrderLifecycleStatus.CANCELED
+
+
+def test_local_paper_amend_margin_invariants_lots_notional_and_market_guard() -> None:
+    """BHS-06: Failed amend keeps margin lock; lots multiply by lot_size; MARKET checks margin."""
+    manifest = build_manifest()
+    desc = manifest.routes["5PAISA___STK"]
+
+    with FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "10000"},
+        ),
+    ) as drv:
+        # Load derivative instrument with lot_size=15 (`N:D:43899`) from golden ScripMaster CSV
+        drv.load_scrip_master_specs(load_golden_text("scrip_master.csv"))
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="5PAISA___STK",
+                symbol="N:D:43899",
+                last_price=Decimal("205.00"),
+                bid_price=Decimal("204.50"),
+                ask_price=Decimal("205.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # 1. Place 2 lots (= 30 shares) @ 200.00 INR -> locks 6000.00 INR, free = 4000.00 INR
+        placed = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-1", client_order_id="P-LOTS-1"),
+            "place_order",
+            OrderRequest(
+                symbol="N:D:43899",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                price=Decimal("200.00"),
+                client_order_id="P-LOTS-1",
+            ),
+        )
+        assert placed.status == WriteStatus.SENT
+        bal1 = drv.fetch_balances("59999999")[0]
+        assert bal1.available == Decimal("4000.00")
+        assert bal1.locked == Decimal("6000.00")
+
+        # 2. Zero-price amend & non-lot-multiple amend must be rejected without touching 6000 lock
+        bad_px_amend = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-0a"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:D:43899",
+                client_order_id="P-LOTS-1",
+                new_price=Decimal("0"),
+            ),
+        )
+        assert bad_px_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_px_amend.error_code == "5P_INVALID_ORDER_PARAM"
+
+        bad_lot_amend = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-0b"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:D:43899",
+                client_order_id="P-LOTS-1",
+                new_quantity=Decimal("10"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_lot_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_lot_amend.error_code == "5P_INVALID_ORDER_PARAM"
+
+        # 3. Failed amend to 4 lots (= 60 shares) @ 200.00 MUST NOT release the 6000 lock!
+        failed_amend = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-2"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:D:43899",
+                client_order_id="P-LOTS-1",
+                new_quantity=Decimal("4"),
+                quantity_unit="lots",
+                new_price=Decimal("200.00"),
+            ),
+        )
+        assert failed_amend.status == WriteStatus.DEFINITE_REJECT
+        assert failed_amend.error_code == "INSUFFICIENT_MARGIN"
+        bal_after_fail = drv.fetch_balances("59999999")[0]
+        assert bal_after_fail.available == Decimal("4000.00")
+        assert bal_after_fail.locked == Decimal("6000.00")
+
+        # 4. Amending price up to 206.00 (>= ask 205.00) fills at 205.00 for 30 shares (6150 INR)!
+        filled_amend = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-3"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:D:43899",
+                client_order_id="P-LOTS-1",
+                new_price=Decimal("206.00"),
+            ),
+        )
+        assert filled_amend.status == WriteStatus.SENT
+        assert filled_amend.order is not None
+        assert filled_amend.order.status == OrderLifecycleStatus.FILLED
+        assert filled_amend.order.avg_fill_price == Decimal("205.00")
+        bal_after_fill = drv.fetch_balances("59999999")[0]
+        # 10000 - (205 * 30 = 6150) == 3850.00 INR (locked == 0)
+        assert bal_after_fill.available == Decimal("3850.00")
+        assert bal_after_fill.locked == Decimal("0")
+
+        # 5. MARKET BUY exceeding remaining 3850 INR free balance is rejected (no negative balance)
+        over_mkt = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-4", client_order_id="P-MKT-OVER"),
+            "place_order",
+            OrderRequest(
+                symbol="N:D:43899",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                client_order_id="P-MKT-OVER",
+            ),
+        )
+        assert over_mkt.status == WriteStatus.DEFINITE_REJECT
+        assert over_mkt.error_code == "INSUFFICIENT_MARGIN"
+        assert drv.fetch_balances("59999999")[0].available == Decimal("3850.00")
+
+        # 6. Unseeded unknown symbol MARKET order fails closed instead of resting with price=None
+        unseeded_mkt = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs06-5", client_order_id="P-MKT-NONE"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:999999",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("1"),
+                quantity_unit="shares",
+                client_order_id="P-MKT-NONE",
+            ),
+        )
+        assert unseeded_mkt.status == WriteStatus.DEFINITE_REJECT
+        assert unseeded_mkt.error_code == "5P_NO_MARKET_PRICE"
 
 
 def test_l2_bt_api_discovery_and_execution_integration() -> None:
