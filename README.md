@@ -1,36 +1,18 @@
 # bt_api_5paisa
 
-5paisa broker plugin package for `bt_api`.
+Indian **5paisa Xstream** stock, equity/index F&O, currency, and commodity derivatives L1 provider for `bt_api` (`bt_api_base >= 1.0.0, < 2.0.0`, Python `>= 3.11`).
 
-## Install
+## Architecture & Key Invariants
 
-```bash
-pip install -e .
-```
-
-## Plugin Entry Point
-
-The package exposes the old plugin mode entry point in `pyproject.toml`:
-
-```toml
-[project.entry-points."bt_api.plugins"]
-5paisa = "bt_api_5paisa.plugin:register_plugin"
-```
-
-## Usage
-
-```python
-from bt_api_5paisa.gateway.adapter import FivePaisaGatewayAdapter
-
-adapter = FivePaisaGatewayAdapter(access_token="demo-token", client_code="demo-client")
-adapter.connect()
-
-balance = adapter.get_balance()
-positions = adapter.get_positions()
-```
-
-## Testing
-
-```bash
-python -m pytest tests/test_auth.py tests/test_mapping.py tests/test_transport.py tests/test_exchange_data.py tests/test_runtime_feed.py tests/test_plugin.py tests/test_contract.py tests/test_bt_api_integration.py -q
-```
+- **Single `bt_api.providers` Entry Point**: `5paisa = "bt_api_5paisa.manifest:build_manifest"` (`venue="5PAISA"`, route `"5PAISA___STK"`), zero `bt_api_py` runtime dependency inside `src/bt_api_5paisa/`.
+- **Strict Environment Separation (`endpoints.py`)**:
+  - `environment="live"` (`execution_backend="venue_live"`): connects strictly over TLS to `https://openapi.5paisa.com` (WCF `/VendorsAPI/Service1.svc/...` & `/V2/historical/...`), OAuth portal `https://dev-openapi.5paisa.com/WebVendorLogin/VLogin/Index`, and streaming WebSocket `openfeed.5paisa.com` (with JWT `RedirectServer` `A`/`B`/`C` routing). Live production writes require `options["allow_production_write"] = "true"`.
+  - `environment="paper"`: 5paisa Xstream provides **no** public broker-hosted UAT/sandbox REST server. Requesting `sandbox`/`testnet`/`uat` fails closed (`ContractError`); `paper` is strictly isolated to `https://mock.5paisa.local` (`venue_mock`) or the deterministic in-memory INR ledger (`local_paper`, explicitly tagged `simulated=True`).
+- **Indian Broker OMS Semantics (`direct_write_provider.py`)**:
+  - Single-attempt `WriteAdmissionGrant.consume()` before wire I/O (`wire_attempts == 1`).
+  - `V1/PlaceOrderRequest` returns `BrokerOrderID`, `RemoteOrderID`, and `"ExchOrderID": "0"` prior to exchange confirmation; new orders are projected as `OrderLifecycleStatus.SUBMITTED` (`filled_quantity=0`), never fake `FILLED`.
+  - `V1/ModifyOrderRequest` and `V1/CancelOrderRequest` require a confirmed non-zero `ExchOrderID`, automatically resolved via idempotent `V3/OrderStatus` / `V4/OrderBook` reads when addressed by `BrokerOrderID` or `client_order_id`.
+  - Ambiguous WCF `head.status == "-1"`, XHTML `"Request Error"`, and post-wire timeouts / HTTP 5xx map to `WriteStatus.EXECUTION_UNKNOWN` (`execution_unknown=True`) with zero retries.
+- **Honest Capability Matrix (`manifest.py`)**:
+  - Declared: `market_stream`, `kline_history`, `account_snapshot`, `positions_snapshot`, `orders_snapshot`, `place_order`, `cancel_order`, `amend_order`.
+  - Excluded: `cancel_all` (no bulk cancel endpoint), paid `Ultra-Trader-Pack` (`20-MarketDepth`, `Ideas`), interactive browser `EDIS`, and unpublished `Options greeks`.
