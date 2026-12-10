@@ -16,7 +16,6 @@ import importlib
 import json
 import ssl
 import threading
-import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -42,6 +41,7 @@ from bt_api_5paisa.symbol_codec import (
 )
 
 MAX_5PAISA_WS_SUBSCRIPTIONS = 3000
+MAX_5PAISA_WS_FRAME_BYTES = 1_048_576
 
 WS_METHOD_MARKET_FEED = "MarketFeedV3"
 WS_METHOD_MARKET_DEPTH = "MarketDepthService"
@@ -62,9 +62,12 @@ _CHANNEL_TO_METHOD: dict[str, str] = {
     "getscripinfoforfuture": WS_METHOD_FUTURE_OI,
 }
 
+_ALLOWED_ORDER_TOPICS: frozenset[str] = frozenset({"orders", "order", "ordertradeconfirmations"})
+
 __all__ = [
     "FivePaisaMarketStream",
     "FivePaisaOrderStream",
+    "MAX_5PAISA_WS_FRAME_BYTES",
     "MAX_5PAISA_WS_SUBSCRIPTIONS",
     "WS_METHOD_FUTURE_OI",
     "WS_METHOD_MARKET_DEPTH",
@@ -76,6 +79,17 @@ __all__ = [
 ]
 
 
+def _is_trusted_5paisa_ws_host(hostname: str) -> bool:
+    host = hostname.strip().lower()
+    return (
+        host == "5paisa.com"
+        or host.endswith(".5paisa.com")
+        or host == "5paisa.local"
+        or host.endswith(".5paisa.local")
+        or host in {"localhost", "127.0.0.1"}
+    )
+
+
 def _validate_wss_base_url(url: str) -> str:
     clean = str(url or "").strip()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
@@ -83,7 +97,50 @@ def _validate_wss_base_url(url: str) -> str:
     parts = urlsplit(clean)
     if (parts.scheme or "").lower() != "wss" or not parts.hostname:
         raise ContractError(f"[5PAISA] WebSocket URL must use TLS wss://, got {url!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ContractError("[5PAISA] WebSocket URL must not embed userinfo credentials")
+    if parts.fragment:
+        raise ContractError("[5PAISA] WebSocket URL must not contain URL fragments")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ContractError(f"[5PAISA] Invalid WebSocket URL port in {url!r}") from exc
+    if not _is_trusted_5paisa_ws_host(parts.hostname):
+        raise ContractError(
+            f"[5PAISA] Untrusted WebSocket host {parts.hostname!r}; expected *.5paisa.com "
+            "or *.5paisa.local"
+        )
     return clean
+
+
+def _validate_session_generation(session_generation: int) -> int:
+    if (
+        isinstance(session_generation, bool)
+        or not isinstance(session_generation, int)
+        or session_generation < 1
+    ):
+        raise ContractError(
+            f"[5PAISA] session_generation must be an int >= 1, got {session_generation!r}"
+        )
+    return session_generation
+
+
+def _decode_bounded_ws_text(raw: str | bytes) -> str:
+    if isinstance(raw, bytes):
+        if len(raw) > MAX_5PAISA_WS_FRAME_BYTES:
+            raise ContractError(
+                f"[5PAISA] WebSocket frame ({len(raw)} bytes) exceeds "
+                f"{MAX_5PAISA_WS_FRAME_BYTES}-byte safety limit"
+            )
+        return raw.decode("utf-8")
+    text = str(raw)
+    byte_len = len(text.encode("utf-8"))
+    if byte_len > MAX_5PAISA_WS_FRAME_BYTES:
+        raise ContractError(
+            f"[5PAISA] WebSocket frame ({byte_len} bytes) exceeds "
+            f"{MAX_5PAISA_WS_FRAME_BYTES}-byte safety limit"
+        )
+    return text
 
 
 def _build_tls_ssl_options() -> dict[str, Any]:
@@ -191,6 +248,7 @@ class FivePaisaMarketStream(MarketStreamPort):
         wss_url: str | None = None,
         client_code: str = "5PAISA",
         credential_binding: CredentialBinding | None = None,
+        session_generation: int = 1,
         max_buffer_size: int = 4096,
         connect_network: bool = False,
         on_send: Callable[[str], None] | None = None,
@@ -208,6 +266,7 @@ class FivePaisaMarketStream(MarketStreamPort):
             if credential_binding is not None
             else str(client_code or "5PAISA").strip().upper()
         )
+        self._session_generation = _validate_session_generation(session_generation)
         self._max_buffer_size = max(16, int(max_buffer_size))
         self._connect_network = connect_network
         self._on_send = on_send
@@ -250,6 +309,11 @@ class FivePaisaMarketStream(MarketStreamPort):
         with self._lock:
             return len(self._subscribed_keys)
 
+    def set_session_generation(self, session_generation: int) -> None:
+        validated = _validate_session_generation(session_generation)
+        with self._lock:
+            self._session_generation = validated
+
     def mark_reconciled(self) -> None:
         with self._lock:
             self._recovery_required = False
@@ -286,9 +350,15 @@ class FivePaisaMarketStream(MarketStreamPort):
             self._started = False
             conn = self._ws_conn
             self._ws_conn = None
+            worker = self._ws_thread
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+        with self._lock:
+            if self._ws_thread is worker and (worker is None or not worker.is_alive()):
+                self._ws_thread = None
 
     def _emit_wire(self, message: str) -> None:
         with self._lock:
@@ -364,7 +434,7 @@ class FivePaisaMarketStream(MarketStreamPort):
             route=self.route,
             account_id=self.account_id,
             strategy_scope=None,
-            session_generation=1,
+            session_generation=self._session_generation,
             stream_epoch=self._epoch,
             sequence=self._seq,
             dedup_key=dedup_key,
@@ -377,7 +447,7 @@ class FivePaisaMarketStream(MarketStreamPort):
 
     def handle_raw_frame(self, raw: str | bytes) -> tuple[StreamEventEnvelope, ...]:
         """Decode a 5paisa `MarketFeedV3` array/dict or `MarketDepthService` JSON frame."""
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        text = _decode_bounded_ws_text(raw)
         cleaned = text.strip()
         if not cleaned or cleaned.lower() in {"ping", "pong"}:
             return ()
@@ -446,7 +516,9 @@ class FivePaisaMarketStream(MarketStreamPort):
                     emitted.append(
                         self._append_envelope_locked(
                             tk_snap,
-                            dedup_key=f"{self.route}:ws_tk:{canon}:{item.get('Time')}:{tk_snap.last_price}",
+                            dedup_key=(
+                                f"{self.route}:ws_tk:{canon}:{item.get('Time')}:{tk_snap.last_price}"
+                            ),
                             coalesceable=True,
                             occurred_at_utc=obs_utc,
                         )
@@ -514,7 +586,7 @@ class FivePaisaMarketStream(MarketStreamPort):
                 if not self._stop_event.is_set():
                     with self._lock:
                         self._recovery_required = True
-                    time.sleep(min(backoff, 15.0))
+                    self._stop_event.wait(min(backoff, 15.0))
                     backoff = min(backoff * 2.0, 15.0)
             finally:
                 with self._lock:
@@ -554,7 +626,7 @@ class FivePaisaOrderStream(MarketStreamPort):
             if credential_binding is not None
             else str(client_code or "5PAISA").strip().upper()
         )
-        self._session_generation = session_generation
+        self._session_generation = _validate_session_generation(session_generation)
         self._max_buffer_size = max(16, int(max_buffer_size))
         self._connect_network = connect_network
         self._on_send = on_send
@@ -565,7 +637,12 @@ class FivePaisaOrderStream(MarketStreamPort):
         self._recovery_required = False
         self._seq = 0
         self._last_polled_seq = 0
+        self._topics: set[str] = set()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._max_buffer_size)
+        self._sent_messages: deque[str] = deque(maxlen=256)
+        self._ws_conn: Any = None
+        self._ws_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
 
     @property
     def stream_epoch(self) -> str:
@@ -577,6 +654,26 @@ class FivePaisaOrderStream(MarketStreamPort):
         with self._lock:
             return bool(self._started and not self._recovery_required)
 
+    @property
+    def recovery_required(self) -> bool:
+        with self._lock:
+            return self._recovery_required
+
+    @property
+    def sent_messages(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._sent_messages)
+
+    def set_session_generation(self, session_generation: int) -> None:
+        validated = _validate_session_generation(session_generation)
+        with self._lock:
+            self._session_generation = validated
+
+    def mark_reconciled(self) -> None:
+        with self._lock:
+            self._recovery_required = False
+            self._last_polled_seq = self._seq
+
     def start(self) -> None:
         with self._lock:
             if not self._started:
@@ -585,11 +682,58 @@ class FivePaisaOrderStream(MarketStreamPort):
                 self._last_polled_seq = 0
                 self._recovery_required = False
                 self._events.clear()
+                self._stop_event.clear()
                 self._started = True
+            if self._connect_network and (
+                self._ws_thread is None or not self._ws_thread.is_alive()
+            ):
+                if self._binding is None:
+                    raise WriteAdmissionDeniedError(
+                        f"[{self.route}] Live 5paisa OrderStream requires CredentialBinding"
+                    )
+                build_5paisa_ws_connect_url(self._binding, base_ws_url=self.wss_url)
+                self._ws_thread = threading.Thread(
+                    target=self._network_loop,
+                    name="5paisa-ws-orders",
+                    daemon=True,
+                )
+                self._ws_thread.start()
 
     def stop(self) -> None:
+        self._stop_event.set()
         with self._lock:
             self._started = False
+            conn = self._ws_conn
+            self._ws_conn = None
+            worker = self._ws_thread
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+        with self._lock:
+            if self._ws_thread is worker and (worker is None or not worker.is_alive()):
+                self._ws_thread = None
+
+    def _build_order_subscription_frame(self, *, subscribe: bool) -> str:
+        return json.dumps(
+            {
+                "Method": WS_METHOD_ORDER_TRADE,
+                "Operation": "Subscribe" if subscribe else "Unsubscribe",
+                "ClientCode": self._client_code,
+            },
+            separators=(",", ":"),
+        )
+
+    def _emit_wire(self, message: str) -> None:
+        with self._lock:
+            self._sent_messages.append(message)
+            conn = self._ws_conn
+        if self._on_send is not None:
+            self._on_send(message)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.send(message)
 
     def subscribe(
         self,
@@ -598,31 +742,48 @@ class FivePaisaOrderStream(MarketStreamPort):
         ack_timeout_sec: float = 5.0,
     ) -> tuple[str, ...]:
         del ack_timeout_sec
-        allowed = {"orders", "order", "ordertradeconfirmations"}
         accepted: list[str] = []
-        for raw in topics:
-            norm = str(raw or "").strip().lower()
-            if not norm:
-                continue
-            if norm not in allowed:
-                raise ContractError(
-                    f"[5PAISA] FivePaisaOrderStream supports {sorted(allowed)}, got {raw!r}"
-                )
-            accepted.append(norm)
-        if accepted and self._on_send is not None:
-            frame = json.dumps(
-                {
-                    "Method": WS_METHOD_ORDER_TRADE,
-                    "Operation": "Subscribe",
-                    "ClientCode": self._client_code,
-                },
-                separators=(",", ":"),
-            )
-            self._on_send(frame)
+        with self._lock:
+            for raw in topics:
+                norm = str(raw or "").strip().lower()
+                if not norm:
+                    continue
+                if norm not in _ALLOWED_ORDER_TOPICS:
+                    raise ContractError(
+                        f"[5PAISA] FivePaisaOrderStream supports "
+                        f"{sorted(_ALLOWED_ORDER_TOPICS)}, got {raw!r}"
+                    )
+                accepted.append(norm)
+            if accepted:
+                self._topics.update(accepted)
+                frame = self._build_order_subscription_frame(subscribe=True)
+            else:
+                frame = ""
+        if frame:
+            self._emit_wire(frame)
         return tuple(accepted)
 
+    def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
+        removed: list[str] = []
+        with self._lock:
+            for raw in topics:
+                norm = str(raw or "").strip().lower()
+                if not norm:
+                    continue
+                if norm not in _ALLOWED_ORDER_TOPICS:
+                    raise ContractError(
+                        f"[5PAISA] FivePaisaOrderStream supports "
+                        f"{sorted(_ALLOWED_ORDER_TOPICS)}, got {raw!r}"
+                    )
+                self._topics.discard(norm)
+                removed.append(norm)
+            frame = self._build_order_subscription_frame(subscribe=False) if removed else ""
+        if frame:
+            self._emit_wire(frame)
+        return tuple(removed)
+
     def handle_raw_frame(self, raw: str | bytes) -> StreamEventEnvelope | None:
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        text = _decode_bounded_ws_text(raw)
         cleaned = text.strip()
         if not cleaned or cleaned.lower() in {"ping", "pong"}:
             return None
@@ -683,15 +844,23 @@ class FivePaisaOrderStream(MarketStreamPort):
             return env
 
     def poll_events(self, *, after_sequence: int = 0, limit: int = 256) -> EventPage:
-        bounded = max(1, int(limit))
+        if (
+            isinstance(after_sequence, bool)
+            or not isinstance(after_sequence, int)
+            or after_sequence < 0
+        ):
+            raise ContractError(f"[5PAISA] after_sequence must be >= 0, got {after_sequence!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ContractError(f"[5PAISA] limit must be >= 1, got {limit!r}")
+
         with self._lock:
             if self._events and after_sequence < (self._events[0].sequence - 1):
                 self._recovery_required = True
             candidates = [ev for ev in self._events if ev.sequence > after_sequence]
-            page = tuple(candidates[:bounded])
+            page = tuple(candidates[:limit])
             if page:
                 self._last_polled_seq = max(self._last_polled_seq, page[-1].sequence)
-            has_more = len(candidates) > bounded
+            has_more = len(candidates) > limit
             next_seq = page[-1].sequence if page else after_sequence
             return EventPage(
                 stream_epoch=self._epoch,
@@ -700,3 +869,43 @@ class FivePaisaOrderStream(MarketStreamPort):
                 has_more=has_more,
                 recovery_required=self._recovery_required,
             )
+
+    def _network_loop(self) -> None:
+        try:
+            ws_mod = importlib.import_module("websocket")
+        except ImportError:
+            with self._lock:
+                self._recovery_required = True
+            return
+
+        ssl_opts = _build_tls_ssl_options()
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            try:
+                if self._binding is None:
+                    return
+                connect_url = build_5paisa_ws_connect_url(self._binding, base_ws_url=self.wss_url)
+                ws = ws_mod.create_connection(connect_url, timeout=10.0, sslopt=ssl_opts)
+                with self._lock:
+                    self._ws_conn = ws
+                    has_topics = bool(self._topics)
+                if has_topics:
+                    ws.send(self._build_order_subscription_frame(subscribe=True))
+                backoff = 1.0
+                while not self._stop_event.is_set():
+                    raw = ws.recv()
+                    if raw:
+                        self.handle_raw_frame(raw)
+            except Exception:
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        self._recovery_required = True
+                    self._stop_event.wait(min(backoff, 15.0))
+                    backoff = min(backoff * 2.0, 15.0)
+            finally:
+                with self._lock:
+                    conn = self._ws_conn
+                    self._ws_conn = None
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()

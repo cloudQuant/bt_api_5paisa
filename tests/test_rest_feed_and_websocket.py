@@ -16,6 +16,7 @@ from bt_api_base.contracts.models import (
 )
 
 from bt_api_5paisa.websocket import (
+    MAX_5PAISA_WS_FRAME_BYTES,
     FivePaisaMarketStream,
     FivePaisaOrderStream,
     build_5paisa_ws_connect_url,
@@ -98,7 +99,17 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     try:
         ws_url = build_5paisa_ws_connect_url(feed.credential_binding)
         assert "aopenfeed" in ws_url
-        assert "Value1=" in ws_url and "%7C59999999" in ws_url or "|59999999" in ws_url
+        assert "Value1=" in ws_url and ("%7C59999999" in ws_url or "|59999999" in ws_url)
+        # BHS-09: build_5paisa_ws_connect_url must reject untrusted WS hosts and fragments
+        with pytest.raises(ContractError):
+            build_5paisa_ws_connect_url(
+                feed.credential_binding, base_ws_url="wss://other-broker.example/ws"
+            )
+        with pytest.raises(ContractError):
+            build_5paisa_ws_connect_url(
+                feed.credential_binding,
+                base_ws_url="wss://mock-ws.5paisa.local/feeds/api/chat#frag",
+            )
     finally:
         feed.disconnect()
 
@@ -106,6 +117,7 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     m_stream = FivePaisaMarketStream(
         route="5PAISA___STK",
         client_code="59999999",
+        session_generation=3,
         on_send=sent_frames.append,
     )
     m_stream.start()
@@ -123,6 +135,7 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     tk_evs = m_stream.handle_raw_frame(json.dumps(fixtures["ws_market_feed_v3"]))
     assert len(tk_evs) == 1
     assert tk_evs[0].coalesceable is True
+    assert tk_evs[0].session_generation == 3
     assert isinstance(tk_evs[0].payload, TickerSnapshot)
     assert tk_evs[0].payload.last_price == Decimal("2952.45")
     assert tk_evs[0].payload.bid_price == Decimal("2952.4")
@@ -134,16 +147,22 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     assert ob_evs[0].payload.bids[0][0] == Decimal("2952.4")
     assert ob_evs[0].payload.asks[0][0] == Decimal("2952.45")
 
+    # BHS-09: oversized frames (> 1 MiB) are rejected before json.loads
+    oversized = b"[" + (b" " * MAX_5PAISA_WS_FRAME_BYTES) + b"]"
+    with pytest.raises(ContractError, match="safety limit"):
+        m_stream.handle_raw_frame(oversized)
+
     page = m_stream.poll_events(after_sequence=0)
     assert len(page.events) == 2
     m_stream.stop()
 
-    # Private OrderTradeConfirmations stream must emit non-coalesceable OrderSnapshot events
+    # Private OrderTradeConfirmations stream: non-coalesceable OrderSnapshot + full port parity
     ord_sent: list[str] = []
     o_stream = FivePaisaOrderStream(
         route="5PAISA___STK",
         account_id="59999999",
         client_code="59999999",
+        session_generation=2,
         on_send=ord_sent.append,
     )
     o_stream.start()
@@ -156,7 +175,28 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     ord_ev = o_stream.handle_raw_frame(json.dumps(fixtures["ws_order_trade"]))
     assert ord_ev is not None
     assert ord_ev.coalesceable is False
+    assert ord_ev.session_generation == 2
     assert isinstance(ord_ev.payload, OrderSnapshot)
     assert ord_ev.payload.status == OrderLifecycleStatus.FILLED
     assert ord_ev.payload.filled_quantity == Decimal("10")
+
+    # BHS-09: OrderStream unsubscribe, frame size guard, mark_reconciled, strict poll_events
+    with pytest.raises(ContractError, match="safety limit"):
+        o_stream.handle_raw_frame(oversized)
+    with pytest.raises(ContractError):
+        o_stream.poll_events(after_sequence=-1)
+    with pytest.raises(ContractError):
+        o_stream.poll_events(limit=0)
+    with pytest.raises(ContractError):
+        o_stream.poll_events(limit=True)  # type: ignore[arg-type]
+
+    unsub = o_stream.unsubscribe(["orders"])
+    assert unsub == ("orders",)
+    assert json.loads(ord_sent[-1]) == {
+        "Method": "OrderTradeConfirmations",
+        "Operation": "Unsubscribe",
+        "ClientCode": "59999999",
+    }
+    assert o_stream.recovery_required is False
+    o_stream.mark_reconciled()
     o_stream.stop()
