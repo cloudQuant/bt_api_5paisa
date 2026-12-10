@@ -1,8 +1,24 @@
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
 *.egg-info/
 build/
 dist/
 .venv/
 venv/
+.DS_Store
+
+# Never commit local credentials, keys, or session dumps
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*credentials*.json
+*secret*.json

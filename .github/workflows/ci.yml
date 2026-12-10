@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -13,30 +16,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install base dependencies
+      - name: Install base and dev dependencies
         run: |
-          pip install "bt_api_base>=0.15,<1.0"
+          python -m pip install --upgrade pip
+          pip install "bt_api_base>=1.0.0,<2.0.0"
+          pip install -e ".[dev]"
 
-      - name: Install package and test tools
-        run: |
-          pip install -e .
-          pip install pytest pytest-asyncio ruff build
+      - name: Ruff format check
+        run: ruff format --check src tests
 
-      - name: Ruff
-        run: ruff check bt_api_5paisa tests
+      - name: Ruff lint
+        run: ruff check src tests
+
+      - name: Mypy strict typecheck
+        run: mypy --config-file pyproject.toml src/bt_api_5paisa tests
 
       - name: Pytest
-        run: python -m pytest tests -q --tb=short
+        run: python -m pytest -W error::ResourceWarning tests -q --tb=short
 
       - name: Build package
         run: python -m build

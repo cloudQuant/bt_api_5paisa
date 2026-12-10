@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from bt_api_base.containers.orders.order import OrderStatus
 from bt_api_base.error import UnifiedErrorCode
 from bt_api_base.testing.contract_suite import BaseVenueContractSuite
 
+import bt_api_5paisa
 from bt_api_5paisa.containers import (
     FivePaisaAccountData,
     FivePaisaBalanceData,
@@ -460,3 +463,41 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         assert by_sym["N:C:467"].instrument_id.option_right is None
         assert by_sym["N:D:55100"].instrument_id.option_right is None
         assert by_sym["N:D:55101"].instrument_id.option_right == "C"
+
+    def test_ocr10_pep562_lazy_exports_and_ci_repo_hygiene(self) -> None:
+        for export_name in bt_api_5paisa.__all__:
+            assert export_name in dir(bt_api_5paisa)
+            assert getattr(bt_api_5paisa, export_name) is not None
+
+        with pytest.raises(AttributeError):
+            _ = bt_api_5paisa.NonExistentFivePaisaSymbol  # type: ignore[attr-defined]
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, bt_api_5paisa; "
+                    "assert 'bt_api_5paisa.live_route_driver' not in sys.modules; "
+                    "assert 'bt_api_5paisa.websocket' not in sys.modules; "
+                    "assert bt_api_5paisa.__version__ == '1.0.0'"
+                ),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert probe.returncode == 0, probe.stderr
+
+        license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        assert "MIT License" in license_text
+
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "bt_api_base>=1.0.0,<2.0.0" in ci_text
+        assert "ruff check src tests" in ci_text
+        assert "persist-credentials: false" in ci_text
+        assert "0.15" not in ci_text
+
+        rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        assert "permissions: {}" in rel_text
+        assert "persist-credentials: false" in rel_text
