@@ -168,6 +168,7 @@ class FivePaisaOrderData(OrderData):
         self.exch_order_id: str | None = None
         self.broker_order_id: str | None = None
         self.remote_order_id: str | None = None
+        self.disclosed_qty: float | None = None
         self.has_been_init_data = False
 
     def init_data(self) -> Self:
@@ -183,12 +184,19 @@ class FivePaisaOrderData(OrderData):
         exch = str(row.get("Exch") or row.get("Exchange") or "").strip().upper()
         exch_type = str(row.get("ExchType") or row.get("ExchangeType") or "").strip().upper()
         code = row.get("ScripCode")
+        code_dec = Decimal("0") if isinstance(code, bool) else to_decimal(code, "0")
         self.order_exchange_id = exch or None
-        self.order_symbol_name = (
-            f"{exch}:{exch_type}:{code}"
-            if (exch and exch_type and code not in (None, "", 0, "0"))
-            else str(row.get("ScripName") or row.get("Symbol") or self.symbol_name)
-        )
+        if (
+            exch
+            and exch_type
+            and code_dec > Decimal("0")
+            and code_dec == code_dec.to_integral_value()
+        ):
+            self.order_symbol_name = f"{exch}:{exch_type}:{int(code_dec)}"
+        else:
+            self.order_symbol_name = str(
+                row.get("ScripName") or row.get("Symbol") or self.symbol_name
+            )
 
         self.exch_order_id = _clean_order_id(row.get("ExchOrderID"))
         self.broker_order_id = _clean_order_id(
@@ -240,8 +248,12 @@ class FivePaisaOrderData(OrderData):
         qty_raw = row.get("Qty") if row.get("Qty") is not None else row.get("OrderQty")
         traded_raw = row.get("TradedQty")
         avg_raw = row.get("AveragePrice")
+        raw_dis = (
+            row.get("DisQty") if row.get("DisQty") not in (None, "") else row.get("DisClosedQty")
+        )
         self.order_size = opt_decimal_float(qty_raw)
         self.executed_qty = opt_decimal_float(traded_raw) if traded_raw is not None else 0.0
+        self.disclosed_qty = opt_decimal_float(raw_dis) if raw_dis not in (None, "") else None
         self.order_price = float(rate_dec) if rate_dec > Decimal("0") else None
         self.order_avg_price = (
             opt_decimal_float(avg_raw)
@@ -273,4 +285,5 @@ class FivePaisaOrderData(OrderData):
         data["exch_order_id"] = self.exch_order_id
         data["broker_order_id"] = self.broker_order_id
         data["remote_order_id"] = self.remote_order_id
+        data["disclosed_qty"] = self.disclosed_qty
         return data

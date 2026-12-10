@@ -122,7 +122,12 @@ class FivePaisaPositionData(PositionData):
             avg_rate = to_decimal(row.get("AvgRate"), "0")
             curr_px = to_decimal(row.get("CurrentPrice"), "0")
             self.position_volume = float(abs(qty))
-            self.position_side = "LONG" if qty >= Decimal("0") else "SHORT"
+            if qty > Decimal("0"):
+                self.position_side = "LONG"
+            elif qty < Decimal("0"):
+                self.position_side = "SHORT"
+            else:
+                self.position_side = "NET"
             self.avg_price = float(avg_rate) if avg_rate > Decimal("0") else None
             self.mark_price = float(curr_px) if curr_px > Decimal("0") else None
             if avg_rate > Decimal("0") and curr_px > Decimal("0"):

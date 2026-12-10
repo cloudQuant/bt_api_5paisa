@@ -482,7 +482,11 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
                 _freeze_containers(
                     [
                         FivePaisaBarData(
-                            row, extra.get("symbol_name", canon), self.asset_type, True
+                            row,
+                            extra.get("symbol_name", canon),
+                            self.asset_type,
+                            True,
+                            bar_period=str(extra.get("period", interval)),
                         )
                         for row in extract_5paisa_candle_rows(raw)
                     ]
@@ -535,7 +539,11 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
                 _freeze_containers(
                     [
                         FivePaisaBarData(
-                            row, extra.get("symbol_name", canon), self.asset_type, True
+                            row,
+                            extra.get("symbol_name", canon),
+                            self.asset_type,
+                            True,
+                            bar_period=str(extra.get("period", str(period))),
                         )
                         for row in extract_5paisa_candle_rows(raw)
                     ]

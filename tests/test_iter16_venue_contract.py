@@ -234,7 +234,11 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
 
         # 3. Historical Candles V2 (`/V2/historical/...`)
         bar = FivePaisaBarData(
-            load_golden_text("historical_candles_v2.json"), "N:C:2885", "STK", False
+            load_golden_text("historical_candles_v2.json"),
+            "N:C:2885",
+            "STK",
+            False,
+            bar_period="15m",
         )
         bar_data = self.assert_container_contract(bar)
         assert bar_data["open_price"] == pytest.approx(2920.0)
@@ -242,6 +246,7 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         assert bar_data["low_price"] == pytest.approx(2915.0)
         assert bar_data["close_price"] == pytest.approx(2938.25)
         assert bar_data["volume"] == pytest.approx(452100.0)
+        assert bar_data["close_time"] == pytest.approx(bar_data["open_time"] + 900.0)
 
         # 4. Order (`PlaceOrderRequest` with `ExchOrderID: "0"` -> SUBMITTED, NEVER auto-FILLED!)
         place_ord = FivePaisaOrderData(
@@ -265,6 +270,7 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         oo_data = self.assert_container_contract(open_ord)
         assert oo_data["order_status"] == OrderStatus.ACCEPTED.value
         assert oo_data["client_order_id"] == "5PTAG001"
+        assert oo_data["disclosed_qty"] == pytest.approx(0.0)
 
         exec_ord = FivePaisaOrderData(
             load_golden_text("order_book_v4.json"),
@@ -296,6 +302,70 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         hold_data = self.assert_container_contract(hold)
         assert hold_data["position_volume"] == pytest.approx(50.0)
         assert hold_data["avg_price"] == pytest.approx(425.5)
+
+        # OCR-09: DisClosedQty, whitespace ScripCode canonicalization, zero-holding NET side,
+        # OHLC clamping / zero-price rejection, and depth sequence extraction
+        dis_ord = FivePaisaOrderData(
+            {
+                "Exch": "n",
+                "ExchType": "c",
+                "ScripCode": " 2885 ",
+                "BuySell": "B",
+                "Qty": 10,
+                "DisClosedQty": 3,
+                "Rate": 2950.0,
+                "OrderStatus": "Pending",
+                "ExchOrderID": "110055",
+            },
+            "N:C:2885",
+            "STK",
+            True,
+        ).init_data()
+        assert dis_ord.order_symbol_name == "N:C:2885"
+        assert dis_ord.get_all_data()["disclosed_qty"] == pytest.approx(3.0)
+
+        zero_hold = FivePaisaPositionData(
+            {"Exch": "N", "ExchType": "C", "NseCode": 1660, "Quantity": 0, "DPQty": 0},
+            "N:C:1660",
+            "STK",
+            True,
+        ).init_data()
+        assert zero_hold.position_side == "NET"
+        assert zero_hold.position_volume == pytest.approx(0.0)
+
+        bad_ohlc_bar = FivePaisaBarData(
+            [["2026-02-10T09:15:00", 300.0, 295.0, 305.0, 302.0, 100]],
+            "N:C:1660",
+            "STK",
+            True,
+            bar_period="5m",
+        ).init_data()
+        assert bad_ohlc_bar.high_price == pytest.approx(305.0)
+        assert bad_ohlc_bar.low_price == pytest.approx(295.0)
+        assert bad_ohlc_bar.bar_status is True
+
+        zero_px_bar = FivePaisaBarData(
+            [["2026-02-10T09:15:00", 0.0, 0.0, 0.0, 0.0, 0]],
+            "N:C:1660",
+            "STK",
+            True,
+        ).init_data()
+        assert zero_px_bar.bar_status is False
+
+        seq_book = FivePaisaOrderBookData(
+            {
+                "Exch": "N",
+                "ExchType": "C",
+                "Token": " 2885 ",
+                "Sequence": 778899,
+                "Details": [{"BbBuySellFlag": 66, "Price": 2950.0, "Quantity": 10}],
+            },
+            "N:C:2885",
+            "STK",
+            True,
+        ).init_data()
+        assert seq_book.order_book_symbol_name == "N:C:2885"
+        assert seq_book.sequence == 778899
 
         # 8. Account & Balance (`V4/Margin`) & ScripMaster CSV
         acct = FivePaisaAccountData(

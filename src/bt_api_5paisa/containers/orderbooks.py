@@ -135,11 +135,22 @@ class FivePaisaOrderBookData(OrderBookData):
         exch = str(body.get("Exch") or body.get("Exchange") or "").strip().upper()
         exch_type = str(body.get("ExchType") or body.get("ExchangeType") or "").strip().upper()
         tok = body.get("Token") if body.get("Token") is not None else body.get("ScripCode")
-        self.order_book_symbol_name = (
-            f"{exch}:{exch_type}:{tok}"
-            if (exch and exch_type and tok not in (None, ""))
-            else self.symbol_name
+        tok_dec = Decimal("0") if isinstance(tok, bool) else to_decimal(tok, "0")
+        if exch and exch_type and tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
+            self.order_book_symbol_name = f"{exch}:{exch_type}:{int(tok_dec)}"
+        else:
+            self.order_book_symbol_name = self.symbol_name
+
+        seq_raw = (
+            body.get("Sequence")
+            if body.get("Sequence") is not None
+            else body.get("SeqNo", body.get("sequence"))
         )
+        if seq_raw not in (None, "") and not isinstance(seq_raw, bool):
+            seq_dec = to_decimal(seq_raw, "-1")
+            if seq_dec >= Decimal("0") and seq_dec == seq_dec.to_integral_value():
+                self.sequence = int(seq_dec)
+
         self.server_time = parse_epoch_seconds(body.get("TimeStamp") or body.get("TickDt"))
         bids, asks = parse_5paisa_depth_levels(self.order_book_data)
         self.bid_price_list = [float(px) for px, _qty, _cnt in bids]

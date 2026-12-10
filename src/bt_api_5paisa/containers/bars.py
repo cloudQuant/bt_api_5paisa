@@ -7,6 +7,7 @@ Each row is `[timestamp_ist_iso, open, high, low, close, volume]` (optional 7th 
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -14,15 +15,19 @@ from decimal import Decimal
 from typing import Any
 
 from bt_api_base.containers.bars.bar import BarData
+from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import BarSnapshot
 
 from bt_api_5paisa.containers._helpers import (
     decode_5paisa_json,
-    opt_decimal_float,
     parse_epoch_seconds,
     snapshot_payload,
 )
-from bt_api_5paisa.normalization import parse_5paisa_timestamp_utc, to_decimal
+from bt_api_5paisa.normalization import (
+    parse_5paisa_timestamp_utc,
+    resolve_5paisa_candle_interval,
+    to_decimal,
+)
 
 __all__ = [
     "FivePaisaBarData",
@@ -96,12 +101,15 @@ class FivePaisaBarData(BarData):
         symbol_name: str = "",
         asset_type: str = "STK",
         has_been_json_encoded: bool = False,
+        *,
+        bar_period: str | None = None,
     ) -> None:
         isolated = snapshot_payload(bar_info)
         super().__init__(isolated, has_been_json_encoded)
         self.exchange_name = "5PAISA"
         self.symbol_name = symbol_name
         self.asset_type = asset_type
+        self.bar_period: str | None = str(bar_period).strip() if bar_period else None
         self.local_update_time = time.time()
         self.bar_data: Any = isolated if has_been_json_encoded else None
         self.has_been_init_data = False
@@ -117,15 +125,33 @@ class FivePaisaBarData(BarData):
         row = rows[0] if rows else ()
         if len(row) >= 6:
             ts = parse_epoch_seconds(row[0])
+            bar_sec = 0
+            if self.bar_period:
+                with contextlib.suppress(ContractError):
+                    _, bar_sec, _ = resolve_5paisa_candle_interval(self.bar_period)
             self.server_time = ts
             self.open_time = ts
-            self.close_time = ts
-            self.open_price = opt_decimal_float(row[1])
-            self.high_price = opt_decimal_float(row[2])
-            self.low_price = opt_decimal_float(row[3])
-            self.close_price = opt_decimal_float(row[4])
-            self.volume = opt_decimal_float(row[5])
-            self.base_asset_volume = self.volume
-            self.bar_status = True
+            self.close_time = (ts + float(bar_sec)) if (ts is not None and bar_sec > 0) else ts
+            o_dec = to_decimal(row[1], "0")
+            h_dec = to_decimal(row[2], "0")
+            l_dec = to_decimal(row[3], "0")
+            c_dec = to_decimal(row[4], "0")
+            v_dec = to_decimal(row[5], "0")
+            if min(o_dec, h_dec, l_dec, c_dec) > Decimal("0") and v_dec >= Decimal("0"):
+                self.open_price = float(o_dec)
+                self.high_price = float(max(o_dec, h_dec, l_dec, c_dec))
+                self.low_price = float(min(o_dec, h_dec, l_dec, c_dec))
+                self.close_price = float(c_dec)
+                self.volume = float(v_dec)
+                self.base_asset_volume = self.volume
+                self.bar_status = True
+            else:
+                self.open_price = float(o_dec) if o_dec > Decimal("0") else None
+                self.high_price = float(h_dec) if h_dec > Decimal("0") else None
+                self.low_price = float(l_dec) if l_dec > Decimal("0") else None
+                self.close_price = float(c_dec) if c_dec > Decimal("0") else None
+                self.volume = float(v_dec) if v_dec >= Decimal("0") else None
+                self.base_asset_volume = self.volume
+                self.bar_status = False
         self.has_been_init_data = True
         return self
