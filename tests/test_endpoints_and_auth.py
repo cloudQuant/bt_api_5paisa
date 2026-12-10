@@ -203,16 +203,40 @@ def test_official_headers_wcf_envelope_and_two_step_totp_access_token_exchange()
     finally:
         feed.disconnect()
 
-    # BHS-05: JWT minted 2 days ago (via `iat`) must be detected as expired by 23:59 IST cut
+    # BHS-05 & OCR-06: JWT minted 2 days ago (via `iat`) must fail closed pre-wire
+    wire_hits = 0
+
+    def never_hit_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal wire_hits
+        wire_hits += 1
+        return httpx.Response(200, json={})
+
     stale_iat = int((datetime.now(UTC) - timedelta(days=2)).timestamp())
-    stale_feed = FivePaisaRequestDataStock(
+    with FivePaisaRequestDataStock(
         environment="paper",
         app_key="DEMO_APP_KEY",
         client_code="59999999",
         access_token=build_dummy_jwt(redirect_server="C", iat=stale_iat),
-        transport=httpx.MockTransport(handler),
-    )
-    try:
+        transport=httpx.MockTransport(never_hit_handler),
+    ) as stale_feed:
         assert stale_feed.has_credentials() is False
-    finally:
-        stale_feed.disconnect()
+        # OCR-06: Lazy AsyncHttpEngine is NOT allocated on sync-only feeds
+        assert stale_feed._async_http_engine is None
+        # OCR-06: Direct feed calls with an expired token fail closed BEFORE wire entry!
+        with pytest.raises(ContractError, match="expired"):
+            stale_feed.get_tick("N:C:2885")
+        assert wire_hits == 0
+    assert stale_feed.is_closed is True
+
+    # OCR-06: Strict validation on timeout_sec and max_read_retries
+    bad_options: tuple[dict[str, object], ...] = (
+        {"timeout_sec": 0},
+        {"timeout_sec": -5},
+        {"timeout_sec": float("nan")},
+        {"timeout_sec": True},
+        {"max_read_retries": -1},
+        {"max_read_retries": True},
+    )
+    for bad_kwargs in bad_options:
+        with pytest.raises(ContractError):
+            FivePaisaRequestDataStock(environment="paper", **bad_kwargs)

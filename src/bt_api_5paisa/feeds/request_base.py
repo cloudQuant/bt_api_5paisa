@@ -1,7 +1,7 @@
 """Real HTTP REST transport & session lifecycle base for 5paisa Xstream (`FivePaisaRequestData`).
 
 Replaces legacy fake `transport.py` (which returned a synthetic dict and performed zero HTTP I/O)
-with `bt_api_base.adapter.transport.HttpEngine` & `AsyncHttpEngine`:
+with `bt_api_base.adapter.transport.HttpEngine` & lazy `AsyncHttpEngine`:
 - Enforces single-attempt writes (`operation_kind="write"`, `max_attempts == 1`, raising
   `AmbiguousWriteError` on post-connect timeouts or HTTP 5xx).
 - Enforces official 5paisa Xstream Rate Limits (`https://xstream.5paisa.com/dev-docs`):
@@ -17,12 +17,13 @@ with `bt_api_base.adapter.transport.HttpEngine` & `AsyncHttpEngine`:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Self
 
 import httpx
 from bt_api_base.adapter.security import CredentialBinding
@@ -71,6 +72,7 @@ from bt_api_5paisa.errors import (
 )
 from bt_api_5paisa.exchange_data import FivePaisaExchangeDataStock
 from bt_api_5paisa.instrument_rules import parse_5paisa_scrip_master_csv
+from bt_api_5paisa.normalization import parse_strict_bool, parse_strict_int
 
 MAX_SCRIP_MASTER_CSV_BYTES = 64 * 1024 * 1024
 _CANONICAL_SCRIP_MASTER_SEGMENTS: dict[str, str] = {
@@ -96,6 +98,20 @@ class WireEntryTracker:
     """Tracks whether execution entered the HTTP wire call during a single-attempt write."""
 
     entered: bool = False
+
+
+def _validate_positive_timeout(raw_timeout: Any) -> float:
+    if raw_timeout is None or isinstance(raw_timeout, bool):
+        raise ContractError(f"[5PAISA] timeout_sec must be a positive number, got {raw_timeout!r}")
+    try:
+        val = float(raw_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            f"[5PAISA] timeout_sec must be a positive number, got {raw_timeout!r}"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ContractError(f"[5PAISA] timeout_sec must be finite and > 0, got {raw_timeout!r}")
+    return val
 
 
 def build_default_5paisa_rate_limiter() -> RateLimiter:
@@ -196,14 +212,23 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         )
         custom_ws_url = working_kwargs.pop("custom_ws_url", None)
         custom_scrip_master_url = working_kwargs.pop("custom_scrip_master_url", None)
-        allow_env_credentials = bool(working_kwargs.pop("allow_env_credentials", False))
+        allow_env_credentials = parse_strict_bool(
+            working_kwargs.pop("allow_env_credentials", False),
+            field_name="allow_env_credentials",
+        )
         sync_transport: httpx.BaseTransport | None = working_kwargs.pop("transport", None)
         async_transport: httpx.AsyncBaseTransport | None = working_kwargs.pop(
             "async_transport", None
         )
         rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
-        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
-        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+        raw_timeout = working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0))
+        timeout_sec = _validate_positive_timeout(raw_timeout)
+        max_read_retries = parse_strict_int(
+            working_kwargs.pop("max_read_retries", 2),
+            field_name="max_read_retries",
+        )
+        if max_read_retries < 0:
+            raise ContractError(f"[5PAISA] max_read_retries must be >= 0, got {max_read_retries!r}")
 
         if allow_env_credentials:
             self._populate_env_credentials_if_missing(working_kwargs)
@@ -239,6 +264,8 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
             self._rate_limiter = (
                 rate_limiter if rate_limiter is not None else build_default_5paisa_rate_limiter()
             )
+            self._timeout_sec = timeout_sec
+            self._max_read_retries = max_read_retries
             self._sync_transport = sync_transport
             self._async_transport = async_transport
             self.http_engine = HttpEngine(
@@ -250,15 +277,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
                 binding=self._credential_binding,
                 transport=sync_transport,
             )
-            self.async_http_engine = AsyncHttpEngine(
-                venue="5PAISA",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
+            self._async_http_engine: AsyncHttpEngine | None = None
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -267,6 +286,22 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
                 if hasattr(self, "http_engine"):
                     self.http_engine.close()
             raise
+
+    @property
+    def async_http_engine(self) -> AsyncHttpEngine:
+        """Lazily create `AsyncHttpEngine` only when async I/O is actually requested."""
+        with self._session_lock:
+            if self._async_http_engine is None:
+                self._async_http_engine = AsyncHttpEngine(
+                    venue="5PAISA",
+                    base_url=self._profile.rest_base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=self._max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=self._credential_binding,
+                    transport=self._async_transport,
+                )
+            return self._async_http_engine
 
     @staticmethod
     def _populate_env_credentials_if_missing(target: dict[str, Any]) -> None:
@@ -363,7 +398,25 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         self._connected = False
         self._is_closed = True
         self.http_engine.close()
-        await self.async_http_engine.aclose()
+        with self._session_lock:
+            async_eng = self._async_http_engine
+        if async_eng is not None:
+            await async_eng.aclose()
+        super().disconnect()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.disconnect()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
         redirect_srv = self.credential_binding.public_metadata.get("redirect_server")
@@ -414,20 +467,46 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         wrap_wcf: bool,
         include_authorization: bool,
     ) -> tuple[str, str, dict[str, str], dict[str, Any] | None]:
+        validate_no_control_chars(endpoint_key_or_path, field_name="endpoint_key_or_path")
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = method or self._params.get_rest_method(endpoint_key_or_path)
             resolved_path = self._params.get_rest_path(
                 endpoint_key_or_path, **(dict(path_params) if path_params else {})
             )
         else:
+            raw_p = endpoint_key_or_path.strip()
+            if (
+                not raw_p
+                or "://" in raw_p
+                or raw_p.startswith("//")
+                or ".." in raw_p
+                or "?" in raw_p
+                or "#" in raw_p
+            ):
+                raise ContractError(
+                    f"[5PAISA] Invalid relative endpoint path {endpoint_key_or_path!r}"
+                )
             resolved_method = method or "POST"
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
+            resolved_path = raw_p if raw_p.startswith("/") else f"/{raw_p}"
 
-        binding = self.credential_binding
+        with self._session_lock:
+            binding = self._credential_binding
+            issued_at = self._token_issued_at_utc
+
+        if include_authorization:
+            tok = str(binding.extra_secrets.get("access_token") or "").strip() or None
+            if tok is not None:
+                eff_issued = issued_at or extract_jwt_issued_at_utc(tok) or datetime.now(UTC)
+                if is_token_expired_by_ist_day_end(
+                    eff_issued,
+                    now_utc=datetime.now(UTC),
+                    access_token=tok,
+                ):
+                    raise ContractError(
+                        "[5PAISA] AccessToken has expired (daily 23:59 IST cut or JWT exp); "
+                        "refresh session before sending authenticated requests"
+                    )
+
         headers = build_5paisa_headers(
             binding,
             include_authorization=include_authorization,
@@ -656,7 +735,8 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
                 public_metadata=meta,
             )
             self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
             if access_token is not None and access_token.strip():
                 norm_jwt = extra.get("access_token")
                 self._token_issued_at_utc = extract_jwt_issued_at_utc(norm_jwt) or datetime.now(UTC)
