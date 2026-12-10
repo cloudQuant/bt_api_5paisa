@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from decimal import Decimal
 
@@ -243,3 +244,58 @@ def test_websocket_market_and_order_streams_offline_framing() -> None:
     assert o_stream.recovery_required is False
     o_stream.mark_reconciled()
     o_stream.stop()
+
+
+def test_ocr08_ws_canonical_reconnect_and_aba_bbo_dedup_keys() -> None:
+    """OCR-08: Unsubscribing via canonical alias removes reconnect topic, exact adjacent
+    duplicate frames are suppressed, and sub-second A->B->A / BBO changes get distinct keys."""
+    fixtures = load_golden("errors_and_ws.json")
+    m_stream = FivePaisaMarketStream(route="5PAISA___STK", client_code="59999999")
+    m_stream.start()
+    try:
+        # Subscribe via alias "NSE:2885" and "depth:NSE:2885", unsubscribe "N:C:2885"
+        m_stream.subscribe(["NSE:2885", "depth:NSE:2885"])
+        assert m_stream.subscription_count == 2
+        m_stream.unsubscribe(["N:C:2885"])
+        assert m_stream.subscription_count == 1
+        assert m_stream.active_topics == ("depth:N:C:2885",)
+        recon_frames = [json.loads(f) for f in m_stream.reconnect_subscription_frames()]
+        assert len(recon_frames) == 1
+        assert recon_frames[0]["Method"] == "MarketDepthService"
+
+        # Ticker A -> duplicate A (suppressed) -> pure BBO change A' -> B -> A (all distinct keys!)
+        tk_a = copy.deepcopy(fixtures["ws_market_feed_v3"])
+        ev_a1 = m_stream.handle_raw_frame(json.dumps(tk_a))
+        assert len(ev_a1) == 1
+        # Exact adjacent duplicate frame is suppressed
+        assert m_stream.handle_raw_frame(json.dumps(tk_a)) == ()
+
+        # Pure BBO update at same 1-second Time & LastRate
+        tk_bbo = copy.deepcopy(tk_a)
+        tk_bbo[0]["BidRate"] = 2952.35
+        ev_bbo = m_stream.handle_raw_frame(json.dumps(tk_bbo))
+        assert len(ev_bbo) == 1
+
+        # Sub-second A -> B -> A oscillation back to original tk_a
+        ev_a2 = m_stream.handle_raw_frame(json.dumps(tk_a))
+        assert len(ev_a2) == 1
+        assert len({ev_a1[0].dedup_key, ev_bbo[0].dedup_key, ev_a2[0].dedup_key}) == 3
+    finally:
+        m_stream.stop()
+
+    # OrderStream suppresses adjacent duplicate frame & filters foreign ClientCode
+    o_stream = FivePaisaOrderStream(
+        route="5PAISA___STK", account_id="59999999", client_code="59999999"
+    )
+    o_stream.start()
+    try:
+        ord_frame = copy.deepcopy(fixtures["ws_order_trade"])
+        ev1 = o_stream.handle_raw_frame(json.dumps(ord_frame))
+        assert ev1 is not None
+        assert o_stream.handle_raw_frame(json.dumps(ord_frame)) is None
+
+        foreign_frame = copy.deepcopy(ord_frame)
+        foreign_frame["ClientCode"] = "61111111"
+        assert o_stream.handle_raw_frame(json.dumps(foreign_frame)) is None
+    finally:
+        o_stream.stop()

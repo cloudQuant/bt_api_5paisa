@@ -17,7 +17,7 @@ import json
 import ssl
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +42,7 @@ from bt_api_5paisa.symbol_codec import (
 
 MAX_5PAISA_WS_SUBSCRIPTIONS = 3000
 MAX_5PAISA_WS_FRAME_BYTES = 1_048_576
+_MAX_WS_SIG_CACHE = 6000
 
 WS_METHOD_MARKET_FEED = "MarketFeedV3"
 WS_METHOD_MARKET_DEPTH = "MarketDepthService"
@@ -60,6 +61,12 @@ _CHANNEL_TO_METHOD: dict[str, str] = {
     "oi": WS_METHOD_FUTURE_OI,
     "future_oi": WS_METHOD_FUTURE_OI,
     "getscripinfoforfuture": WS_METHOD_FUTURE_OI,
+}
+
+_METHOD_TO_PREFIX: dict[str, str] = {
+    WS_METHOD_MARKET_FEED: "",
+    WS_METHOD_MARKET_DEPTH: "depth:",
+    WS_METHOD_FUTURE_OI: "oi:",
 }
 
 _ALLOWED_ORDER_TOPICS: frozenset[str] = frozenset({"orders", "order", "ordertradeconfirmations"})
@@ -155,20 +162,21 @@ def _build_tls_ssl_options() -> dict[str, Any]:
     }
 
 
+def _canonical_topic_for_key(method: str, canonical_symbol: str) -> str:
+    prefix = _METHOD_TO_PREFIX.get(method, "")
+    return f"{prefix}{canonical_symbol}"
+
+
 def build_5paisa_ws_connect_url(
     binding: CredentialBinding,
     *,
     base_ws_url: str | None = None,
 ) -> str:
     """Build authenticated 5paisa WS connect URL with `?Value1={access_token}|{client_code}`."""
-    token = validate_no_control_chars(
-        str(binding.extra_secrets.get("access_token") or "").strip(),
-        field_name="access_token",
-    )
-    client_code = validate_no_control_chars(
-        str(binding.public_metadata.get("client_code") or "").strip().upper(),
-        field_name="client_code",
-    )
+    raw_token = str(binding.extra_secrets.get("access_token") or "")
+    token = validate_no_control_chars(raw_token, field_name="access_token").strip()
+    raw_cc = str(binding.public_metadata.get("client_code") or "")
+    client_code = validate_no_control_chars(raw_cc, field_name="client_code").strip().upper()
     if not token or not client_code:
         raise WriteAdmissionDeniedError(
             "[5PAISA] WebSocket connection requires non-empty access_token and client_code"
@@ -207,7 +215,8 @@ def build_5paisa_ws_subscription_frames(
     subscribe: bool = True,
 ) -> list[str]:
     """Group topics by `Method` and build official 5paisa WebSocket JSON subscription payloads."""
-    cc = validate_no_control_chars(str(client_code or "").strip().upper(), field_name="ClientCode")
+    raw_cc = str(client_code if client_code is not None else "")
+    cc = validate_no_control_chars(raw_cc, field_name="ClientCode").strip().upper()
     op = "Subscribe" if subscribe else "Unsubscribe"
     grouped: dict[str, list[dict[str, Any]]] = {}
     seen: set[tuple[str, str]] = set()
@@ -277,7 +286,7 @@ class FivePaisaMarketStream(MarketStreamPort):
         self._seq = 0
         self._last_polled_seq = 0
         self._subscribed_keys: set[tuple[str, str]] = set()
-        self._topics: set[str] = set()
+        self._last_frame_sig: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._max_buffer_size)
         self._sent_messages: deque[str] = deque(maxlen=256)
         self._ws_conn: Any = None
@@ -309,6 +318,26 @@ class FivePaisaMarketStream(MarketStreamPort):
         with self._lock:
             return len(self._subscribed_keys)
 
+    @property
+    def active_topics(self) -> tuple[str, ...]:
+        """Return canonical active subscription topics derived strictly from `_subscribed_keys`."""
+        with self._lock:
+            return tuple(
+                _canonical_topic_for_key(method, canon_sym)
+                for method, canon_sym in sorted(self._subscribed_keys)
+            )
+
+    def reconnect_subscription_frames(self) -> tuple[str, ...]:
+        """Build reconnect subscription frames strictly from canonical `_subscribed_keys`."""
+        topics = self.active_topics
+        if not topics:
+            return ()
+        return tuple(
+            build_5paisa_ws_subscription_frames(
+                topics, client_code=self._client_code, subscribe=True
+            )
+        )
+
     def set_session_generation(self, session_generation: int) -> None:
         validated = _validate_session_generation(session_generation)
         with self._lock:
@@ -327,6 +356,7 @@ class FivePaisaMarketStream(MarketStreamPort):
                 self._last_polled_seq = 0
                 self._recovery_required = False
                 self._events.clear()
+                self._last_frame_sig.clear()
                 self._stop_event.clear()
                 self._started = True
             if self._connect_network and (
@@ -370,6 +400,20 @@ class FivePaisaMarketStream(MarketStreamPort):
             with contextlib.suppress(Exception):
                 conn.send(message)
 
+    def _check_and_store_sig_locked(
+        self,
+        key: tuple[str, str],
+        sig: tuple[Any, ...],
+    ) -> bool:
+        """Return False if `sig` is identical to the immediate previous frame for `key`."""
+        if self._last_frame_sig.get(key) == sig:
+            return False
+        self._last_frame_sig[key] = sig
+        self._last_frame_sig.move_to_end(key)
+        while len(self._last_frame_sig) > _MAX_WS_SIG_CACHE:
+            self._last_frame_sig.popitem(last=False)
+        return True
+
     def subscribe(
         self,
         topics: Sequence[str],
@@ -394,7 +438,6 @@ class FivePaisaMarketStream(MarketStreamPort):
                 cleaned, client_code=self._client_code, subscribe=True
             )
             self._subscribed_keys.update(new_keys)
-            self._topics.update(cleaned)
 
         for frame in frames:
             self._emit_wire(frame)
@@ -406,7 +449,6 @@ class FivePaisaMarketStream(MarketStreamPort):
             for raw in topics:
                 method, sym = parse_5paisa_ws_topic(raw)
                 self._subscribed_keys.discard((method, sym.canonical))
-                self._topics.discard(raw.strip())
                 cleaned.append(raw.strip())
             if not cleaned:
                 return ()
@@ -421,7 +463,7 @@ class FivePaisaMarketStream(MarketStreamPort):
         self,
         payload: object,
         *,
-        dedup_key: str,
+        dedup_prefix: str,
         coalesceable: bool,
         occurred_at_utc: datetime,
     ) -> StreamEventEnvelope:
@@ -430,6 +472,7 @@ class FivePaisaMarketStream(MarketStreamPort):
             if oldest.sequence > self._last_polled_seq:
                 self._recovery_required = True
         self._seq += 1
+        dedup_key = f"{dedup_prefix}:{self._epoch}:{self._seq}"
         env = StreamEventEnvelope(
             route=self.route,
             account_id=self.account_id,
@@ -473,7 +516,8 @@ class FivePaisaMarketStream(MarketStreamPort):
             except ContractError:
                 continue
 
-            obs_utc = parse_5paisa_timestamp_utc(item.get("TickDt") or item.get("TimeStamp"))
+            raw_ts = item.get("TickDt") or item.get("TimeStamp")
+            obs_utc = parse_5paisa_timestamp_utc(raw_ts)
             is_depth = any(k in item for k in ("Details", "MarketDepthData", "Bids", "Asks"))
 
             if is_depth:
@@ -489,15 +533,16 @@ class FivePaisaMarketStream(MarketStreamPort):
                         observed_at_utc=obs_utc,
                     )
                     with self._lock:
-                        ob_ts_ms = int(obs_utc.timestamp() * 1000)
-                        emitted.append(
-                            self._append_envelope_locked(
-                                ob_snap,
-                                dedup_key=f"{self.route}:ws_ob:{canon}:{ob_ts_ms}",
-                                coalesceable=True,
-                                occurred_at_utc=obs_utc,
+                        sig_ob = (raw_ts, bids, asks)
+                        if self._check_and_store_sig_locked(("depth", canon), sig_ob):
+                            emitted.append(
+                                self._append_envelope_locked(
+                                    ob_snap,
+                                    dedup_prefix=f"{self.route}:ws_ob:{canon}",
+                                    coalesceable=True,
+                                    occurred_at_utc=obs_utc,
+                                )
                             )
-                        )
             elif "LastRate" in item or "BidRate" in item or "OffRate" in item:
                 tk_c = FivePaisaTickerData(item, canon, "STK", True).init_data()
                 tk_c.freeze()
@@ -513,16 +558,25 @@ class FivePaisaMarketStream(MarketStreamPort):
                     observed_at_utc=obs_utc,
                 )
                 with self._lock:
-                    emitted.append(
-                        self._append_envelope_locked(
-                            tk_snap,
-                            dedup_key=(
-                                f"{self.route}:ws_tk:{canon}:{item.get('Time')}:{tk_snap.last_price}"
-                            ),
-                            coalesceable=True,
-                            occurred_at_utc=obs_utc,
-                        )
+                    sig_tk = (
+                        raw_ts,
+                        item.get("Time"),
+                        tk_snap.last_price,
+                        tk_snap.bid_price,
+                        tk_snap.ask_price,
+                        tk_snap.bid_size,
+                        tk_snap.ask_size,
+                        item.get("TotalQty"),
                     )
+                    if self._check_and_store_sig_locked(("tick", canon), sig_tk):
+                        emitted.append(
+                            self._append_envelope_locked(
+                                tk_snap,
+                                dedup_prefix=f"{self.route}:ws_tk:{canon}",
+                                coalesceable=True,
+                                occurred_at_utc=obs_utc,
+                            )
+                        )
 
         return tuple(emitted)
 
@@ -571,12 +625,8 @@ class FivePaisaMarketStream(MarketStreamPort):
                 ws = ws_mod.create_connection(connect_url, timeout=10.0, sslopt=ssl_opts)
                 with self._lock:
                     self._ws_conn = ws
-                    topics_snap = sorted(self._topics)
-                if topics_snap:
-                    for frame in build_5paisa_ws_subscription_frames(
-                        topics_snap, client_code=self._client_code, subscribe=True
-                    ):
-                        ws.send(frame)
+                for frame in self.reconnect_subscription_frames():
+                    ws.send(frame)
                 backoff = 1.0
                 while not self._stop_event.is_set():
                     raw = ws.recv()
@@ -638,6 +688,7 @@ class FivePaisaOrderStream(MarketStreamPort):
         self._seq = 0
         self._last_polled_seq = 0
         self._topics: set[str] = set()
+        self._last_order_sig: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._max_buffer_size)
         self._sent_messages: deque[str] = deque(maxlen=256)
         self._ws_conn: Any = None
@@ -682,6 +733,7 @@ class FivePaisaOrderStream(MarketStreamPort):
                 self._last_polled_seq = 0
                 self._recovery_required = False
                 self._events.clear()
+                self._last_order_sig.clear()
                 self._stop_event.clear()
                 self._started = True
             if self._connect_network and (
@@ -791,6 +843,15 @@ class FivePaisaOrderStream(MarketStreamPort):
         if not isinstance(frame, Mapping):
             return None
 
+        if self._client_code and self._client_code != "5PAISA":
+            raw_cc = frame.get("ClientCode") or frame.get("OrderRequesterCode")
+            if (
+                raw_cc is not None
+                and str(raw_cc).strip()
+                and str(raw_cc).strip().upper() != self._client_code
+            ):
+                return None
+
         exch = str(frame.get("Exch") or "N").strip().upper()
         exch_type = str(frame.get("ExchType") or "C").strip().upper()
         code = str(frame.get("ScripCode") or "").strip()
@@ -818,16 +879,30 @@ class FivePaisaOrderStream(MarketStreamPort):
             symbol_fallback=fb_sym,
             fallback_order_id=oid,
         )
-        dedup = (
-            f"{self.route}:ordws:{snap.order_id}:{snap.status.value}:"
-            f"{snap.filled_quantity}:{snap.price}"
+        ord_sig = (
+            snap.status.value,
+            snap.quantity,
+            snap.filled_quantity,
+            snap.price,
+            snap.avg_fill_price,
+            snap.venue_extensions.get("stop_loss_price"),
+            snap.venue_extensions.get("disclosed_quantity"),
+            snap.venue_extensions.get("status_text"),
         )
         with self._lock:
+            if self._last_order_sig.get(snap.order_id) == ord_sig:
+                return None
+            self._last_order_sig[snap.order_id] = ord_sig
+            self._last_order_sig.move_to_end(snap.order_id)
+            while len(self._last_order_sig) > _MAX_WS_SIG_CACHE:
+                self._last_order_sig.popitem(last=False)
+
             if self._events.maxlen is not None and len(self._events) >= self._events.maxlen:
                 oldest = self._events[0]
                 if oldest.sequence > self._last_polled_seq:
                     self._recovery_required = True
             self._seq += 1
+            dedup = f"{self.route}:ordws:{snap.order_id}:{self._epoch}:{self._seq}"
             env = StreamEventEnvelope(
                 route=self.route,
                 account_id=self.account_id,
