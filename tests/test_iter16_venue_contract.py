@@ -173,6 +173,36 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         for secret_val in ("DEMO_TOK_1", "554433", "VK_99", "RT_88"):
             assert secret_val not in repr_redacted
 
+        # OCR-02: bare 3-part JWT redaction, string RMSResponseCode '-15', and raw_decode
+        from bt_api_base.exceptions import RequestFailedError
+
+        from bt_api_5paisa.errors import extract_5paisa_error_from_exception
+        from tests.conftest import build_dummy_jwt
+
+        bare_jwt = build_dummy_jwt("C")
+        assert bare_jwt not in redact_5paisa_sensitive_data(f"Auth failure on {bare_jwt}")
+
+        str_rms_payload = {
+            "head": {"status": "0"},
+            "body": {"Status": 0, "RMSResponseCode": "-15", "Message": "Exchange is closed."},
+        }
+        assert is_5paisa_payload_success(str_rms_payload) is False
+        c_str_rms = classify_5paisa_error(str_rms_payload)
+        assert c_str_rms is not None and c_str_rms.code == "5P_RMS_-15"
+        assert c_str_rms.definite_reject is True
+
+        trailing_exc = RequestFailedError(
+            venue="5PAISA",
+            status_code=400,
+            message=(
+                'HTTP 400: {"head":{"status":"0"},"body":{"Status":9,"Message":"Token Expired."}}'
+                " (POST /VendorsAPI/Service1.svc/V1/PlaceOrderRequest)"
+            ),
+        )
+        extracted_trailing = extract_5paisa_error_from_exception(trailing_exc)
+        assert extracted_trailing is not None
+        assert extracted_trailing.code == "5P_SESSION_EXPIRED"
+
     def test_all_frozen_containers_against_official_golden_samples(self) -> None:
         # 1. REST MarketFeed V1 Ticker (`LastRate`, WCF `/Date(...+0530)/`)
         ticker = FivePaisaTickerData(
