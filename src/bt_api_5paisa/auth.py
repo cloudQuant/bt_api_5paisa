@@ -26,7 +26,7 @@ import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Literal
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.contracts.errors import ContractError
@@ -35,6 +35,7 @@ from bt_api_5paisa.endpoints import (
     FIVEPAISA_LIVE_OAUTH_LOGIN_URL,
     FIVEPAISA_PAPER_MOCK_OAUTH_URL,
     FivePaisaEnvironment,
+    validate_5paisa_environment_url,
 )
 
 __all__ = [
@@ -62,7 +63,7 @@ IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30), name="IST")
 
 
 def validate_no_control_chars(value: str, *, field_name: str) -> str:
-    """Reject CR/LF/NUL/tab control characters in headers and auth tokens."""
+    """Reject CR/LF/NUL/tab control characters BEFORE stripping whitespace."""
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ContractError(f"[5PAISA] Control characters are forbidden in {field_name}")
     return value
@@ -70,7 +71,8 @@ def validate_no_control_chars(value: str, *, field_name: str) -> str:
 
 def normalize_bearer_token(raw_token: str) -> str:
     """Strip optional `Bearer ` / `bearer ` prefix and reject internal whitespace/control chars."""
-    cleaned = validate_no_control_chars(raw_token.strip(), field_name="access_token")
+    checked = validate_no_control_chars(raw_token, field_name="access_token")
+    cleaned = checked.strip()
     if cleaned.lower().startswith("bearer "):
         cleaned = cleaned[7:].strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
@@ -164,8 +166,10 @@ def is_token_expired_by_ist_day_end(
 def _pick_first_str(source: Mapping[str, Any], keys: tuple[str, ...]) -> str:
     for key in keys:
         val = source.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+        if val is not None:
+            raw_text = validate_no_control_chars(str(val), field_name=key)
+            if raw_text.strip():
+                return raw_text.strip()
     return ""
 
 
@@ -304,7 +308,9 @@ def build_5paisa_headers(
         "Accept": "application/json",
     }
     if include_authorization:
-        token = binding.extra_secrets.get("access_token", "").strip()
+        raw_tok = binding.extra_secrets.get("access_token", "")
+        validate_no_control_chars(raw_tok, field_name="access_token")
+        token = raw_tok.strip()
         if not token:
             raise ContractError("[5PAISA] Missing access_token for authenticated REST request")
         headers["Authorization"] = f"Bearer {normalize_bearer_token(token)}"
@@ -318,13 +324,38 @@ def build_5paisa_wcf_envelope(
     head_key_field: Literal["key", "Key"] = "key",
 ) -> dict[str, Any]:
     """Wrap request `body` in official 5paisa WCF `{"head": {"key": "<app_key>"}, "body": ...}`."""
-    app_key = (binding.api_key or "").strip()
+    raw_key = binding.api_key or ""
+    validate_no_control_chars(raw_key, field_name="app_key")
+    app_key = raw_key.strip()
     if not app_key:
         raise ContractError("[5PAISA] Missing app_key (User Key) for WCF request envelope")
     return {
-        "head": {head_key_field: validate_no_control_chars(app_key, field_name="app_key")},
+        "head": {head_key_field: app_key},
         "body": dict(body),
     }
+
+
+def _validate_oauth_redirect_uri(
+    redirect_url: str,
+    *,
+    environment: FivePaisaEnvironment,
+) -> str:
+    checked = validate_no_control_chars(redirect_url, field_name="redirect_url")
+    cleaned = checked.strip()
+    parts = urlsplit(cleaned)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in {"https", "http"} or not host:
+        raise ContractError(
+            f"[5PAISA] OAuth redirect_url must be an https/http URL with host, got {redirect_url!r}"
+        )
+    if parts.username is not None or parts.password is not None or parts.fragment:
+        raise ContractError(
+            "[5PAISA] OAuth redirect_url must not contain userinfo credentials or #fragment"
+        )
+    if environment == "live" and scheme != "https" and host not in {"localhost", "127.0.0.1"}:
+        raise ContractError("[5PAISA] Live OAuth redirect_url must use https:// (or localhost)")
+    return cleaned
 
 
 def build_oauth_login_url(
@@ -336,36 +367,62 @@ def build_oauth_login_url(
     base_login_url: str | None = None,
 ) -> str:
     """Build official 5paisa OAuth WebVendorLogin URL (`VendorKey`, `ResponseURL`, `State`)."""
-    vk = validate_no_control_chars(vendor_key.strip(), field_name="vendor_key")
+    vk = validate_no_control_chars(vendor_key, field_name="vendor_key").strip()
     if not vk:
         raise ContractError("[5PAISA] vendor_key (app_key) is required for OAuth login URL")
-    root = base_login_url or (
-        FIVEPAISA_LIVE_OAUTH_LOGIN_URL if environment == "live" else FIVEPAISA_PAPER_MOCK_OAUTH_URL
-    )
-    query: dict[str, str] = {"VendorKey": vk}
-    if redirect_url is not None and redirect_url.strip():
-        query["ResponseURL"] = validate_no_control_chars(
-            redirect_url.strip(), field_name="redirect_url"
+    if base_login_url is not None and base_login_url.strip():
+        root = validate_5paisa_environment_url(
+            environment,
+            base_login_url,
+            label="oauth_login_url",
+            expected_scheme="https",
         )
-    if state is not None and state.strip():
-        query["State"] = validate_no_control_chars(state.strip(), field_name="state")
+    else:
+        root = (
+            FIVEPAISA_LIVE_OAUTH_LOGIN_URL
+            if environment == "live"
+            else FIVEPAISA_PAPER_MOCK_OAUTH_URL
+        )
+    query: dict[str, str] = {"VendorKey": vk}
+    if redirect_url is not None:
+        validate_no_control_chars(redirect_url, field_name="redirect_url")
+        if redirect_url.strip():
+            query["ResponseURL"] = _validate_oauth_redirect_uri(
+                redirect_url, environment=environment
+            )
+    if state is not None:
+        checked_state = validate_no_control_chars(state, field_name="state")
+        if checked_state.strip():
+            query["State"] = checked_state.strip()
     return f"{root}?{urlencode(query)}"
 
 
 def extract_request_token_from_redirect(redirect_url: str) -> dict[str, str]:
     """Parse `?RequestToken=<token>&state=<state>` from 5paisa OAuth redirect callback URL."""
-    parsed = urlparse(redirect_url.strip())
+    checked_url = validate_no_control_chars(redirect_url, field_name="redirect_url")
+    parsed = urlparse(checked_url.strip())
+    if parsed.scheme and parsed.scheme.lower() not in {"https", "http"}:
+        raise ContractError(
+            f"[5PAISA] Invalid OAuth callback URL scheme {parsed.scheme!r} in {redirect_url!r}"
+        )
     qs = parse_qs(parsed.query)
     req_tok_vals = qs.get("RequestToken") or qs.get("requestToken") or qs.get("request_token")
-    if not req_tok_vals or not req_tok_vals[0].strip():
+    if not req_tok_vals:
         raise ContractError(
             "[5PAISA] OAuth redirect URL does not contain a non-empty RequestToken parameter"
         )
-    req_tok = validate_no_control_chars(req_tok_vals[0].strip(), field_name="RequestToken")
+    raw_tok = validate_no_control_chars(req_tok_vals[0], field_name="RequestToken")
+    req_tok = raw_tok.strip()
+    if not req_tok or any(ch.isspace() for ch in req_tok):
+        raise ContractError(
+            "[5PAISA] OAuth redirect URL contains an empty or whitespace-tainted RequestToken"
+        )
     out: dict[str, str] = {"request_token": req_tok}
     state_vals = qs.get("State") or qs.get("state")
-    if state_vals and state_vals[0].strip():
-        out["state"] = validate_no_control_chars(state_vals[0].strip(), field_name="state")
+    if state_vals:
+        raw_st = validate_no_control_chars(state_vals[0], field_name="state")
+        if raw_st.strip():
+            out["state"] = raw_st.strip()
     return out
 
 
@@ -377,18 +434,18 @@ def build_totp_login_payload(
     pin: str | None = None,
 ) -> dict[str, Any]:
     """Build official `POST /VendorsAPI/Service1.svc/TOTPLogin` JSON payload."""
-    cc = validate_no_control_chars(
-        (client_code or binding.public_metadata.get("client_code") or "").strip(),
-        field_name="Email_ID",
+    raw_cc = (
+        client_code
+        if client_code is not None
+        else (binding.public_metadata.get("client_code") or "")
     )
-    totp_val = validate_no_control_chars(
-        (totp or binding.extra_secrets.get("totp") or "").strip(),
-        field_name="TOTP",
+    raw_totp = totp if totp is not None else (binding.extra_secrets.get("totp") or "")
+    raw_pin = (
+        pin if pin is not None else (binding.passphrase or binding.extra_secrets.get("pin") or "")
     )
-    pin_val = validate_no_control_chars(
-        (pin or binding.passphrase or binding.extra_secrets.get("pin") or "").strip(),
-        field_name="PIN",
-    )
+    cc = validate_no_control_chars(raw_cc, field_name="Email_ID").strip()
+    totp_val = validate_no_control_chars(raw_totp, field_name="TOTP").strip()
+    pin_val = validate_no_control_chars(raw_pin, field_name="PIN").strip()
     if not cc or not totp_val or not pin_val:
         raise ContractError("[5PAISA] TOTPLogin requires client_code (Email_ID), totp, and pin")
     return build_5paisa_wcf_envelope(
@@ -410,23 +467,20 @@ def build_access_token_payload(
     user_id: str | None = None,
 ) -> dict[str, Any]:
     """Build official `POST /VendorsAPI/Service1.svc/GetAccessToken` JSON payload."""
-    rt = validate_no_control_chars(
-        (request_token or binding.extra_secrets.get("request_token") or "").strip(),
-        field_name="RequestToken",
+    raw_rt = (
+        request_token
+        if request_token is not None
+        else (binding.extra_secrets.get("request_token") or "")
     )
-    enc = validate_no_control_chars(
-        (
-            encryption_key
-            or binding.api_secret
-            or binding.extra_secrets.get("encryption_key")
-            or ""
-        ).strip(),
-        field_name="EncryKey",
+    raw_enc = (
+        encryption_key
+        if encryption_key is not None
+        else (binding.api_secret or binding.extra_secrets.get("encryption_key") or "")
     )
-    uid = validate_no_control_chars(
-        (user_id or binding.public_metadata.get("user_id") or "").strip(),
-        field_name="UserId",
-    )
+    raw_uid = user_id if user_id is not None else (binding.public_metadata.get("user_id") or "")
+    rt = validate_no_control_chars(raw_rt, field_name="RequestToken").strip()
+    enc = validate_no_control_chars(raw_enc, field_name="EncryKey").strip()
+    uid = validate_no_control_chars(raw_uid, field_name="UserId").strip()
     if not rt or not enc or not uid:
         raise ContractError(
             "[5PAISA] GetAccessToken requires request_token, encryption_key, and user_id"

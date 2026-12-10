@@ -68,6 +68,37 @@ def test_environment_isolation_and_fail_closed_uat() -> None:
         resolve_5paisa_endpoint_profile(
             environment="live", custom_rest_url=f"{FIVEPAISA_LIVE_REST_BASE_URL}?extra=1"
         )
+    # OCR-01: scheme mismatch (`wss://` on REST or `https://` on WS), pre-strip control chars,
+    # OAuth redirect_url scheme/fragment guard, and get_rest_path traversal guard
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="paper", custom_rest_url="wss://mock.5paisa.local"
+        )
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="paper", custom_ws_url=FIVEPAISA_PAPER_MOCK_REST_BASE_URL
+        )
+    with pytest.raises(ContractError):
+        extract_5paisa_credentials({"app_key": "DEMO_KEY\r\n"})
+    with pytest.raises(ContractError):
+        build_oauth_login_url(
+            "DEMO_KEY",
+            redirect_url="javascript:alert(1)",
+            environment="paper",
+        )
+    with pytest.raises(ContractError):
+        build_oauth_login_url(
+            "DEMO_KEY",
+            redirect_url="https://mock.5paisa.local/cb#frag",
+            environment="paper",
+        )
+    from bt_api_5paisa.exchange_data import FivePaisaExchangeDataStock
+
+    ex_data = FivePaisaExchangeDataStock(environment="paper")
+    with pytest.raises(ContractError):
+        ex_data.get_rest_path("scrip_master", segment="../V1/CancelOrderRequest")
+    with pytest.raises(ContractError):
+        ex_data.get_rest_path("scrip_master")
 
 
 def test_jwt_redirect_server_routing_and_2359_ist_expiry() -> None:

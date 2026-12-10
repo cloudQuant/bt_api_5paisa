@@ -544,7 +544,10 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         """Download public `ScripMaster/segment/{segment}` CSV (no auth required)."""
         if self._is_closed:
             raise ContractError("[5PAISA] FivePaisaRequestData is already closed")
-        raw_seg = validate_no_control_chars(str(segment or "All").strip(), field_name="segment")
+        raw_seg_input = validate_no_control_chars(
+            str(segment if segment is not None else "All"), field_name="segment"
+        )
+        raw_seg = raw_seg_input.strip() or "All"
         seg = _CANONICAL_SCRIP_MASTER_SEGMENTS.get(raw_seg.lower())
         if seg is None:
             allowed = sorted(_CANONICAL_SCRIP_MASTER_SEGMENTS.values())
@@ -624,24 +627,26 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         with self._session_lock:
             extra = dict(self._credential_binding.extra_secrets)
             meta = dict(self._credential_binding.public_metadata)
-            if access_token is not None and access_token.strip():
-                norm_tok = normalize_bearer_token(access_token)
-                extra["access_token"] = norm_tok
-                redir = extract_jwt_redirect_server(norm_tok)
-                if redir:
-                    meta["redirect_server"] = redir
-            if request_token is not None and request_token.strip():
-                extra["request_token"] = validate_no_control_chars(
-                    request_token.strip(), field_name="request_token"
-                )
-            if refresh_token is not None and refresh_token.strip():
-                extra["refresh_token"] = validate_no_control_chars(
-                    refresh_token.strip(), field_name="refresh_token"
-                )
-            if client_code is not None and client_code.strip():
-                meta["client_code"] = validate_no_control_chars(
-                    client_code.strip().upper(), field_name="client_code"
-                )
+            if access_token is not None:
+                validate_no_control_chars(access_token, field_name="access_token")
+                if access_token.strip():
+                    norm_tok = normalize_bearer_token(access_token)
+                    extra["access_token"] = norm_tok
+                    redir = extract_jwt_redirect_server(norm_tok)
+                    if redir:
+                        meta["redirect_server"] = redir
+            if request_token is not None:
+                checked_rt = validate_no_control_chars(request_token, field_name="request_token")
+                if checked_rt.strip():
+                    extra["request_token"] = checked_rt.strip()
+            if refresh_token is not None:
+                checked_rf = validate_no_control_chars(refresh_token, field_name="refresh_token")
+                if checked_rf.strip():
+                    extra["refresh_token"] = checked_rf.strip()
+            if client_code is not None:
+                checked_cc = validate_no_control_chars(client_code, field_name="client_code")
+                if checked_cc.strip():
+                    meta["client_code"] = checked_cc.strip().upper()
             self._credential_binding = CredentialBinding(
                 venue="5PAISA",
                 api_key=self._credential_binding.api_key,

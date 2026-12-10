@@ -137,13 +137,46 @@ class FivePaisaExchangeData(ExchangeData):
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
         return method
 
+    @staticmethod
+    def _sanitize_path_segment(name: str, value: Any) -> str:
+        if value is None or isinstance(value, bool):
+            raise ContractError(
+                f"[5PAISA] REST path parameter {name!r} must be a non-empty string/int"
+            )
+        raw = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ContractError(f"[5PAISA] Control characters are forbidden in path param {name!r}")
+        clean = raw.strip()
+        if (
+            not clean
+            or clean in {".", ".."}
+            or ".." in clean
+            or any(ch in clean for ch in ("/", "\\", "?", "#", "%"))
+        ):
+            raise ContractError(
+                f"[5PAISA] Illegal path traversal/delimiter in path parameter {name}={value!r}"
+            )
+        return clean
+
     def get_rest_path(self, key: str, **params: Any) -> str:
         path = self.rest_paths.get(key)
         if not path:
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
         if params:
-            return path.format(**params)
-        return path
+            safe_params = {k: self._sanitize_path_segment(k, v) for k, v in params.items()}
+            try:
+                formatted = path.format(**safe_params)
+            except KeyError as exc:
+                raise ContractError(
+                    f"[{self.exchange_name}] Missing REST path parameter {exc} for {key!r}"
+                ) from exc
+        else:
+            formatted = path
+        if "{" in formatted or "}" in formatted:
+            raise ContractError(
+                f"[{self.exchange_name}] Unresolved REST path placeholders in {formatted!r}"
+            )
+        return formatted
 
     def get_rest_url(self, key: str, **params: str) -> tuple[str, str]:
         method = self.get_rest_method(key)
