@@ -32,6 +32,25 @@ __all__ = [
     "project_5paisa_instrument_rules",
 ]
 
+_DERIVATIVE_EXCH_TYPES: frozenset[str] = frozenset({"D", "U", "M"})
+_NON_OPTION_CP_TYPES: frozenset[str] = frozenset(
+    {
+        "XX",
+        "EQ",
+        "BE",
+        "BL",
+        "BZ",
+        "FUT",
+        "FUTIDX",
+        "FUTSTK",
+        "FUTCOM",
+        "FUTCUR",
+        "FUTIRC",
+        "INDEX",
+        "UND",
+    }
+)
+
 
 def parse_5paisa_scrip_master_csv(csv_text: str) -> list[dict[str, str]]:
     """Parse official 5paisa ScripMaster CSV text into normalized row dicts."""
@@ -61,12 +80,12 @@ def _extract_scrip_rows(payload: Any) -> Sequence[Mapping[str, Any]]:
         if stripped.startswith(("[", "{")):
             return _extract_scrip_rows(json.loads(stripped))
         return parse_5paisa_scrip_master_csv(stripped)
-    if isinstance(payload, list):
+    if isinstance(payload, list | tuple):
         return [r for r in payload if isinstance(r, Mapping)]
     if isinstance(payload, Mapping):
         for key in ("Data", "data", "scrips"):
             val = payload.get(key)
-            if isinstance(val, list):
+            if isinstance(val, list | tuple):
                 return [r for r in val if isinstance(r, Mapping)]
         if any(k in payload for k in ("ScripCode", "scripcode", "scrip_code")):
             return [payload]
@@ -103,17 +122,38 @@ def _normalize_expiry(raw_expiry: Any) -> str | None:
     return text
 
 
-def _detect_option_right(row: Mapping[str, Any], name: str) -> Literal["C", "P"] | None:
-    cp = str(_get_field(row, "CpType", "ScripType", "Series") or "").strip().upper()
-    if cp in {"CE", "CALL", "CA"}:
+def _detect_option_right(
+    row: Mapping[str, Any],
+    name: str,
+    *,
+    exch_type: str,
+) -> Literal["C", "P"] | None:
+    """Detect Call (`'C'`) or Put (`'P'`) option right strictly on derivative segments."""
+    if exch_type not in _DERIVATIVE_EXCH_TYPES:
+        return None
+
+    cp_primary = str(_get_field(row, "CpType") or "").strip().upper()
+    if cp_primary in {"CE", "CALL", "CA"}:
         return "C"
-    if cp in {"PE", "PUT", "PA"}:
+    if cp_primary in {"PE", "PUT", "PA"}:
         return "P"
-    up_name = name.upper()
-    if " " in up_name and (up_name.endswith(" CE") or up_name.endswith("CE")):
+    if cp_primary in _NON_OPTION_CP_TYPES:
+        return None
+
+    series_val = str(_get_field(row, "ScripType", "Series") or "").strip().upper()
+    if series_val in {"CE", "CALL", "CA"}:
         return "C"
-    if " " in up_name and (up_name.endswith(" PE") or up_name.endswith("PE")):
+    if series_val in {"PE", "PUT", "PA"}:
         return "P"
+    if series_val in _NON_OPTION_CP_TYPES:
+        return None
+
+    if not cp_primary and not series_val:
+        up_name = name.strip().upper()
+        if up_name.endswith(" CE"):
+            return "C"
+        if up_name.endswith(" PE"):
+            return "P"
     return None
 
 
@@ -165,7 +205,7 @@ def project_5paisa_instrument_rules(
         name_str = str(
             _get_field(row, "Name", "SymbolRoot", "Root", "Symbol") or scrip_code
         ).strip()
-        opt_right = _detect_option_right(row, name_str)
+        opt_right = _detect_option_right(row, name_str, exch_type=exch_type)
         strike_raw = to_decimal(_get_field(row, "StrikeRate"), "0")
         strike_dec = strike_raw if (opt_right is not None and strike_raw > Decimal("0")) else None
 

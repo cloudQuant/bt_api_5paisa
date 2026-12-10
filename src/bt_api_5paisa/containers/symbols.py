@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bt_api_base.containers.symbols.symbol import SymbolData
-from bt_api_base.contracts.errors import MalformedPayloadError
+from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 
 from bt_api_5paisa.containers._helpers import (
     decode_5paisa_json,
@@ -15,10 +15,28 @@ from bt_api_5paisa.containers._helpers import (
     snapshot_payload,
 )
 from bt_api_5paisa.instrument_rules import parse_5paisa_scrip_master_csv
+from bt_api_5paisa.symbol_codec import parse_5paisa_symbol
 
 __all__ = [
     "FivePaisaSymbolData",
 ]
+
+
+def _parse_target_scrip_selector(
+    target_scrip_code: str,
+) -> tuple[str | None, str | None, str]:
+    cleaned = str(target_scrip_code).strip()
+    if not cleaned:
+        raise MalformedPayloadError("[5PAISA] target_scrip_code must not be empty")
+    if ":" in cleaned:
+        try:
+            parsed = parse_5paisa_symbol(cleaned)
+            return parsed.exch, parsed.exch_type, str(parsed.scrip_code)
+        except ContractError as exc:
+            raise MalformedPayloadError(
+                f"[5PAISA] Invalid canonical target_scrip_code {target_scrip_code!r}: {exc}"
+            ) from exc
+    return None, None, cleaned
 
 
 def _extract_scrip_row(raw: Any, *, target_scrip_code: str | None = None) -> Mapping[str, Any]:
@@ -34,27 +52,37 @@ def _extract_scrip_row(raw: Any, *, target_scrip_code: str | None = None) -> Map
     elif isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
+        found_seq = False
         for key in ("Data", "data", "scrips"):
             val = raw.get(key)
             if isinstance(val, list | tuple):
                 rows = [r for r in val if isinstance(r, Mapping)]
+                found_seq = True
                 break
-        if not rows:
-            return raw
+        if not found_seq:
+            rows = [raw]
     else:
         raise MalformedPayloadError(
             f"[5PAISA] FivePaisaSymbolData expected CSV/JSON or Mapping, got {type(raw).__name__}"
         )
 
     if not rows:
-        return {}
+        raise MalformedPayloadError("[5PAISA] FivePaisaSymbolData received zero scrip rows")
     if target_scrip_code is not None:
-        want = str(target_scrip_code).strip()
+        want_exch, want_type, want_code = _parse_target_scrip_selector(target_scrip_code)
         for r in rows:
             code = str(r.get("ScripCode") or r.get("Token") or "").strip()
-            if code == want:
+            r_exch = str(r.get("Exch") or r.get("Exchange") or "").strip().upper()
+            r_type = str(r.get("ExchType") or r.get("ExchangeType") or "").strip().upper()
+            if (
+                code == want_code
+                and (want_exch is None or not r_exch or r_exch == want_exch)
+                and (want_type is None or not r_type or r_type == want_type)
+            ):
                 return r
-        return {}
+        raise MalformedPayloadError(
+            f"[5PAISA] FivePaisaSymbolData found no scrip matching {target_scrip_code!r}"
+        )
     return rows[0]
 
 
@@ -101,10 +129,13 @@ class FivePaisaSymbolData(SymbolData):
         row = _extract_scrip_row(self.symbol_data, target_scrip_code=self._target_scrip_code)
         exch = str(row.get("Exch") or row.get("Exchange") or "").strip().upper()
         exch_type = str(row.get("ExchType") or row.get("ExchangeType") or "").strip().upper()
-        code = row.get("ScripCode") if row.get("ScripCode") is not None else row.get("Token")
-        self.symbol_name = (
-            f"{exch}:{exch_type}:{code}" if (exch and exch_type and code is not None) else ""
-        )
+        raw_code = row.get("ScripCode") if row.get("ScripCode") is not None else row.get("Token")
+        code_str = str(raw_code).strip() if raw_code is not None else ""
+        if not (exch and exch_type and code_str.isdigit() and int(code_str) > 0):
+            raise MalformedPayloadError(
+                "[5PAISA] FivePaisaSymbolData row missing valid Exch, ExchType, or ScripCode"
+            )
+        self.symbol_name = f"{exch}:{exch_type}:{int(code_str)}"
         self.base_asset = (
             str(row.get("Name") or row.get("SymbolRoot") or row.get("Root") or "").strip() or None
         )

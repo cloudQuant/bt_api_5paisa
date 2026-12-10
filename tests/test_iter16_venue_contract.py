@@ -293,3 +293,70 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         assert sym_data["price_tick"] == pytest.approx(0.05)
         assert sym_data["min_qty"] == pytest.approx(15.0)
         assert sym_data["strike_price"] == pytest.approx(48000.0)
+
+        # BHS-10: canonical `N:D:43899` selector works, missing target raises MalformedPayloadError,
+        # and cash/futures names ending in `CE`/`PE` (e.g. `BAJAJ FINANCE`) are NOT Call options!
+        from bt_api_base.contracts.errors import MalformedPayloadError
+
+        from bt_api_5paisa.instrument_rules import project_5paisa_instrument_rules
+
+        canon_sym = FivePaisaSymbolData(
+            load_golden_text("scrip_master.csv"),
+            False,
+            target_scrip_code="N:D:43899",
+        ).init_data()
+        assert canon_sym.get_all_data()["symbol_name"] == "N:D:43899"
+        with pytest.raises(MalformedPayloadError):
+            FivePaisaSymbolData(
+                load_golden_text("scrip_master.csv"),
+                False,
+                target_scrip_code="N:D:9999999",
+            ).init_data()
+
+        projected = project_5paisa_instrument_rules(
+            [
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": "317",
+                    "Name": "BAJAJ FINANCE",
+                    "Series": "EQ",
+                    "CpType": "XX",
+                    "LotSize": "1",
+                    "TickSize": "0.05",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": "467",
+                    "Name": "HDFC LIFE INSURANCE",
+                    "LotSize": "1",
+                    "TickSize": "0.05",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "D",
+                    "ScripCode": "55100",
+                    "Name": "BAJAJ FINANCE 26 MAR 2026",
+                    "CpType": "XX",
+                    "Expiry": "2026-03-26",
+                    "LotSize": "125",
+                    "TickSize": "0.05",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "D",
+                    "ScripCode": "55101",
+                    "Name": "BANKNIFTY 26 MAR 2026 CE",
+                    "Expiry": "2026-03-26",
+                    "StrikeRate": "48000.00",
+                    "LotSize": "15",
+                    "TickSize": "0.05",
+                },
+            ]
+        )
+        by_sym = {sp.instrument_id.canonical_symbol: sp for sp in projected}
+        assert by_sym["N:C:317"].instrument_id.option_right is None
+        assert by_sym["N:C:467"].instrument_id.option_right is None
+        assert by_sym["N:D:55100"].instrument_id.option_right is None
+        assert by_sym["N:D:55101"].instrument_id.option_right == "C"
