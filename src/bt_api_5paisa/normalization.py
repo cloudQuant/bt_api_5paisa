@@ -84,6 +84,7 @@ __all__ = [
     "TIMEFRAME_TO_5PAISA_INTERVAL",
     "build_5paisa_normalization_spec",
     "derive_5paisa_remote_order_id",
+    "fill_cursor_sort_key",
     "format_5paisa_date_ist",
     "is_fill_after_cursor",
     "parse_5paisa_fills_cursor",
@@ -154,8 +155,10 @@ def parse_5paisa_timestamp_utc(
     raw_ts: Any,
     *,
     reference_ist_date: date | None = None,
+    default_utc: datetime | None = None,
 ) -> datetime:
     """Parse 5paisa WCF `/Date(...)`, IST ISO strings, `HH:MM:SS`, or epoch ms to UTC."""
+    fallback = default_utc if default_utc is not None else datetime.now(UTC)
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=_IST).astimezone(UTC)
@@ -164,25 +167,25 @@ def parse_5paisa_timestamp_utc(
     if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
         val = float(raw_ts)
         if val <= 0:
-            return datetime.now(UTC)
+            return fallback
         if val > 10_000_000_000:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=UTC)
 
     text = str(raw_ts or "").strip()
     if not text or text == "0":
-        return datetime.now(UTC)
+        return fallback
 
     if "/Date(" in text:
         wcf_ms = parse_wcf_epoch_ms(text)
         if wcf_ms is None:
-            return datetime.now(UTC)
+            return fallback
         return datetime.fromtimestamp(wcf_ms / 1000.0, tz=UTC)
 
     if text.isdigit():
         val = float(text)
         if val <= 0:
-            return datetime.now(UTC)
+            return fallback
         if val > 10_000_000_000:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=UTC)
@@ -215,7 +218,7 @@ def parse_5paisa_timestamp_utc(
         except ValueError:
             continue
 
-    return datetime.now(UTC)
+    return fallback
 
 
 def format_5paisa_date_ist(dt_utc: datetime) -> str:
@@ -319,6 +322,14 @@ def parse_5paisa_fills_cursor(cursor: str | None) -> tuple[int, str]:
     return (int(ms_part), fid_part.strip())
 
 
+def fill_cursor_sort_key(exec_ms: int, fill_id: str) -> tuple[int, int, int, str]:
+    """Total-order sort key matching `is_fill_after_cursor` (`'9'` strictly before `'10'`)."""
+    clean_fid = fill_id.strip()
+    if clean_fid.isdigit():
+        return (exec_ms, 0, int(clean_fid), "")
+    return (exec_ms, 1, 0, clean_fid)
+
+
 def is_fill_after_cursor(
     *,
     exec_ms: int,
@@ -328,10 +339,4 @@ def is_fill_after_cursor(
 ) -> bool:
     if not cursor_fid and cursor_ms == 0:
         return True
-    if exec_ms > cursor_ms:
-        return True
-    if exec_ms < cursor_ms:
-        return False
-    if fill_id.isdigit() and cursor_fid.isdigit():
-        return int(fill_id) > int(cursor_fid)
-    return fill_id > cursor_fid
+    return fill_cursor_sort_key(exec_ms, fill_id) > fill_cursor_sort_key(cursor_ms, cursor_fid)

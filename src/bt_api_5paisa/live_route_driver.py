@@ -85,6 +85,7 @@ from bt_api_5paisa.feeds.stock import FivePaisaRequestDataStock
 from bt_api_5paisa.instrument_rules import project_5paisa_instrument_rules
 from bt_api_5paisa.normalization import (
     derive_5paisa_remote_order_id,
+    fill_cursor_sort_key,
     is_fill_after_cursor,
     parse_5paisa_fills_cursor,
     parse_5paisa_timestamp_utc,
@@ -989,7 +990,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                     continue
                 exch = str(row.get("Exch") or "N").strip().upper()
                 exch_type = str(row.get("ExchType") or "C").strip().upper()
-                code = str(row.get("ScripCode") or "2885").strip()
+                code_int = int(to_decimal(row.get("ScripCode", 0), "0"))
                 eoid = str(row.get("ExchOrderID") or "").strip()
                 if eoid == "0":
                     eoid = ""
@@ -998,6 +999,21 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                     boid = ""
                 roid = str(row.get("RemoteOrderID") or "").strip() or None
                 prim = eoid or boid or (roid or "")
+                tracked = self._direct_writer.lookup_tracked_order(
+                    order_id=prim or None,
+                    client_order_id=roid,
+                    account_id=account_id,
+                )
+                fb_sym: str | None = None
+                if exch and exch_type and code_int > 0:
+                    try:
+                        fb_sym = self.canonical_symbol(f"{exch}:{exch_type}:{code_int}")
+                    except ContractError:
+                        fb_sym = None
+                if fb_sym is None and tracked is not None:
+                    fb_sym = tracked.symbol
+                if fb_sym is None:
+                    continue
                 coid = self._direct_writer.lookup_client_order_id(
                     prim,
                     broker_order_id=boid or None,
@@ -1007,7 +1023,6 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                 strat = self._direct_writer.lookup_strategy_id(
                     prim, broker_order_id=boid or None, remote_order_id=roid
                 )
-                fb_sym = f"{exch}:{exch_type}:{code}" if code.isdigit() else "N:C:2885"
                 snap = project_5paisa_order_snapshot(
                     row,
                     route=self.descriptor.route_key,
@@ -1089,7 +1104,10 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                 qty = to_decimal(row.get("Qty"), "0")
                 if px <= Decimal("0") or qty <= Decimal("0"):
                     continue
-                ts_utc = parse_5paisa_timestamp_utc(row.get("ExchangeTradeTime"))
+                ts_utc = parse_5paisa_timestamp_utc(
+                    row.get("ExchangeTradeTime") or row.get("ExchOrderTime"),
+                    default_utc=datetime(1970, 1, 1, tzinfo=UTC),
+                )
                 exec_ms = int(ts_utc.timestamp() * 1000)
                 if not is_fill_after_cursor(
                     exec_ms=exec_ms, fill_id=fid, cursor_ms=cur_ms, cursor_fid=cur_fid
@@ -1130,7 +1148,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                 )
                 matching.append((exec_ms, snap))
 
-            matching.sort(key=lambda it: (it[0], it[1].fill_id))
+            matching.sort(key=lambda it: fill_cursor_sort_key(it[0], it[1].fill_id))
             fills_out = tuple(it[1] for it in matching)
             next_cur = f"{matching[-1][0]}:{matching[-1][1].fill_id}" if matching else cursor
             return fills_out, next_cur
@@ -1145,7 +1163,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                     exec_ms=ms, fill_id=f.fill_id, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     paper_matching.append((ms, f))
-        paper_matching.sort(key=lambda it: (it[0], it[1].fill_id))
+        paper_matching.sort(key=lambda it: fill_cursor_sort_key(it[0], it[1].fill_id))
         out_p = tuple(it[1] for it in paper_matching)
         next_p = (
             f"{paper_matching[-1][0]}:{paper_matching[-1][1].fill_id}" if paper_matching else cursor
@@ -1265,7 +1283,28 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                         or (remote_oid and r_roid == remote_oid)
                     )
                     if oid_match or coid_match:
+                        if r_boid == "0":
+                            r_boid = ""
                         prim = r_eoid or r_boid or r_roid
+                        coid_fb = (
+                            coid_clean
+                            or (prior.client_order_id if prior is not None else None)
+                            or self._direct_writer.lookup_client_order_id(
+                                prim,
+                                broker_order_id=r_boid or None,
+                                remote_order_id=r_roid or None,
+                                account_id=account_id,
+                            )
+                        )
+                        strat_fb = (
+                            prior.strategy_id
+                            if prior is not None
+                            else self._direct_writer.lookup_strategy_id(
+                                prim,
+                                broker_order_id=r_boid or None,
+                                remote_order_id=r_roid or None,
+                            )
+                        )
                         snap = project_5paisa_order_snapshot(
                             row,
                             route=self.descriptor.route_key,
@@ -1273,9 +1312,20 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                             codec=self._codec,
                             symbol_fallback=canon,
                             fallback_order_id=prim,
-                            client_order_id=coid_clean or (r_roid or None),
+                            client_order_id=coid_fb,
+                            strategy_id=strat_fb,
                         )
                         if snap.symbol == canon:
+                            if prim:
+                                self._direct_writer._record_tracked_order(
+                                    primary_oid=prim,
+                                    exch_oid=r_eoid or None,
+                                    broker_oid=r_boid or None,
+                                    remote_oid=r_roid or None,
+                                    coid_str=coid_fb or prim,
+                                    snap=snap,
+                                    strategy_id=strat_fb,
+                                )
                             return snap
             return None
 

@@ -1312,21 +1312,22 @@ class FivePaisaDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
+        req_canon: str | None = None
+        if request.symbol and request.symbol.strip():
             try:
-                cancel_canon = self._codec.to_canonical_symbol(request.symbol)
+                req_canon = self._codec.to_canonical_symbol(request.symbol)
             except ContractError as exc:
                 return self._reject(grant, native_id, "5P_INVALID_SYMBOL", exc)
-            if cancel_canon != prior.symbol:
+            if prior is not None and req_canon != prior.symbol:
                 return self._reject(
                     grant,
                     native_id,
                     "ORDER_SYMBOL_MISMATCH",
-                    f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+                    f"Cancel symbol {req_canon!r} != tracked order symbol {prior.symbol!r}",
                 )
 
-        exch_oid, _remote_row = self._resolve_exch_order_id_remote(
-            symbol=request.symbol,
+        exch_oid, remote_row = self._resolve_exch_order_id_remote(
+            symbol=req_canon or request.symbol,
             order_id=request.order_id,
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
@@ -1339,9 +1340,29 @@ class FivePaisaDirectWriteProvider:
                 "5paisa CancelOrderRequest requires a confirmed non-zero ExchOrderID",
             )
 
+        sym_fb: str | None = prior.symbol if prior is not None else req_canon
+        if sym_fb is None and remote_row:
+            r_exch = str(remote_row.get("Exch") or remote_row.get("Exchange") or "").strip().upper()
+            r_type = (
+                str(remote_row.get("ExchType") or remote_row.get("ExchangeType") or "")
+                .strip()
+                .upper()
+            )
+            r_code = int(to_decimal(remote_row.get("ScripCode", 0), "0"))
+            if r_exch and r_type and r_code > 0:
+                with contextlib.suppress(ContractError):
+                    sym_fb = self._codec.to_canonical_symbol(f"{r_exch}:{r_type}:{r_code}")
+        if sym_fb is None:
+            return self._reject(
+                grant,
+                native_id,
+                "5P_MISSING_SYMBOL",
+                "CancelOrderRequest requires symbol when target order symbol is unknown",
+            )
+
         with self._feed.track_wire_entry() as wire_state:
             try:
-                resp = self._feed.cancel_order(request.symbol, exch_oid)
+                resp = self._feed.cancel_order(sym_fb, exch_oid)
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
@@ -1387,7 +1408,6 @@ class FivePaisaDirectWriteProvider:
                 exch_oid, broker_order_id=broker_oid, remote_order_id=remote_oid
             )
         )
-        sym_fb = prior.symbol if prior is not None else (request.symbol or "N:C:2885")
         snap = project_5paisa_order_snapshot(
             payload,
             route=self.route,

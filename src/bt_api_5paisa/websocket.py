@@ -633,7 +633,12 @@ class FivePaisaOrderStream(MarketStreamPort):
         exch = str(frame.get("Exch") or "N").strip().upper()
         exch_type = str(frame.get("ExchType") or "C").strip().upper()
         code = str(frame.get("ScripCode") or "").strip()
-        fb_sym = f"{exch}:{exch_type}:{code}" if (code.isdigit() and int(code) > 0) else "N:C:2885"
+        if not (code.isdigit() and int(code) > 0):
+            return None
+        try:
+            fb_sym = parse_5paisa_symbol(f"{exch}:{exch_type}:{int(code)}").canonical
+        except ContractError:
+            return None
         oid = str(
             frame.get("ExchOrderID")
             or frame.get("BrokerOrderId")

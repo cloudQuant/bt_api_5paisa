@@ -421,6 +421,188 @@ def test_local_paper_amend_margin_invariants_lots_notional_and_market_guard() ->
         assert unseeded_mkt.error_code == "5P_NO_MARKET_PRICE"
 
 
+def test_numeric_fill_cursor_pagination_and_no_reliance_2885_fallback() -> None:
+    """BHS-08: Numeric fill_id cursor pagination, sentinel ts, and no N:C:2885 fallback."""
+    import json
+
+    import httpx
+
+    from bt_api_5paisa.feeds.stock import FivePaisaRequestDataStock
+    from bt_api_5paisa.websocket import FivePaisaOrderStream
+    from tests.conftest import build_dummy_jwt
+
+    trade_payload = {
+        "head": {"status": "0", "statusDescription": "Success"},
+        "body": {
+            "Status": 0,
+            "Message": "Success",
+            "TradeBookDetail": [
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": 1660,
+                    "ScripName": "ITC",
+                    "BuySell": "B",
+                    "Qty": 5,
+                    "Rate": 442.25,
+                    "ExchOrderID": "1100001",
+                    "ExchangeTradeID": "10",
+                    "ExchangeTradeTime": "/Date(1706956047000+0530)/",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": 1660,
+                    "ScripName": "ITC",
+                    "BuySell": "B",
+                    "Qty": 5,
+                    "Rate": 442.00,
+                    "ExchOrderID": "1100001",
+                    "ExchangeTradeID": "9",
+                    "ExchangeTradeTime": "/Date(1706956047000+0530)/",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": 1660,
+                    "ScripName": "ITC",
+                    "BuySell": "B",
+                    "Qty": 2,
+                    "Rate": 441.50,
+                    "ExchOrderID": "1100000",
+                    "ExchangeTradeID": "7",
+                    "ExchangeTradeTime": "/Date(-62135596800000)/",
+                },
+            ],
+        },
+    }
+    order_book_payload = {
+        "head": {"status": "0", "statusDescription": "Success"},
+        "body": {
+            "Status": 0,
+            "Message": "Success",
+            "OrderBookDetail": [
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": 0,
+                    "BuySell": "B",
+                    "Qty": 10,
+                    "Rate": 100.0,
+                    "OrderStatus": "Pending",
+                    "ExchOrderID": "9990001",
+                },
+                {
+                    "Exch": "N",
+                    "ExchType": "C",
+                    "ScripCode": 1660,
+                    "BuySell": "B",
+                    "Qty": 10,
+                    "Rate": 440.0,
+                    "OrderStatus": "Pending",
+                    "BrokerOrderId": 88709999,
+                    "ExchOrderID": "11009999",
+                    "RemoteOrderID": "5PTAG999",
+                },
+            ],
+        },
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/V1/TradeBook"):
+            return httpx.Response(200, json=trade_payload)
+        if req.url.path.endswith("/V4/OrderBook"):
+            return httpx.Response(200, json=order_book_payload)
+        if req.url.path.endswith("/V3/OrderStatus"):
+            return httpx.Response(
+                200,
+                json={
+                    "head": {"status": "0", "statusDescription": "Success"},
+                    "body": {"Status": 0, "OrdStatusResLst": []},
+                },
+            )
+        if req.url.path.endswith("/V1/PlaceOrderRequest"):
+            return httpx.Response(
+                200,
+                json={
+                    "head": {"status": "0", "statusDescription": "Success"},
+                    "body": {
+                        "BrokerOrderID": 88709999,
+                        "ClientCode": "59999999",
+                        "Exch": "N",
+                        "ExchOrderID": "0",
+                        "ExchType": "C",
+                        "Message": "Success",
+                        "RMSResponseCode": 0,
+                        "ScripCode": 1660,
+                        "Status": 0,
+                        "RemoteOrderID": "5PTAG999",
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    feed = FivePaisaRequestDataStock(
+        environment="paper",
+        app_key="DEMO_APP_KEY",
+        access_token=build_dummy_jwt("C"),
+        client_code="59999999",
+        transport=httpx.MockTransport(handler),
+    )
+    manifest = build_manifest()
+    desc = manifest.routes["5PAISA___STK"]
+    with FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="paper", write_enabled=True),
+        feed=feed,
+    ) as drv:
+        fills, cur = drv.fetch_fills("59999999")
+        assert [f.fill_id for f in fills] == ["7", "9", "10"]
+        assert cur == "1706956047000:10"
+        # Next poll must return empty (neither sentinel ts fill "7" nor numeric "10" re-emits!)
+        fills2, cur2 = drv.fetch_fills("59999999", cursor=cur)
+        assert fills2 == ()
+        assert cur2 == cur
+
+        # Malformed ScripCode=0 row is skipped instead of fabricating RELIANCE N:C:2885
+        open_ords = drv.fetch_open_orders("59999999")
+        assert [o.symbol for o in open_ords] == ["N:C:1660"]
+
+        # Place order with strategy_id, then resolve via get_order V4/OrderBook fallback
+        placed = drv.send_single_write(
+            _driver_grant(drv, intent_id="bhs08-1", client_order_id="5PTAG999"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("440.00"),
+                client_order_id="5PTAG999",
+                strategy_id="strat-alpha",
+            ),
+        )
+        assert placed.status == WriteStatus.SENT
+        resolved = drv.get_order("59999999", "N:C:1660", order_id="88709999")
+        assert resolved is not None
+        assert resolved.order_id == "11009999"
+        assert resolved.strategy_id == "strat-alpha"
+
+    ord_ws = FivePaisaOrderStream(wss_url="wss://mock-ws.5paisa.local/feeds/api/chat")
+    ord_ws.start()
+    try:
+        bad_ev = ord_ws.handle_raw_frame(
+            json.dumps(
+                {"Exch": "N", "ExchType": "C", "ExchOrderID": "11001", "OrderStatus": "Pending"}
+            )
+        )
+        assert bad_ev is None
+    finally:
+        ord_ws.stop()
+
+
 def test_l2_bt_api_discovery_and_execution_integration() -> None:
     bt_api_py = pytest.importorskip("bt_api_py")
     from bt_api_py.config import BtApiConfig, RouteConfig
