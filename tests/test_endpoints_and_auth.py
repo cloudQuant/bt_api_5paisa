@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -26,6 +26,7 @@ from bt_api_5paisa.endpoints import (
     resolve_5paisa_ws_base_url,
 )
 from bt_api_5paisa.feeds.stock import FivePaisaRequestDataStock
+from bt_api_5paisa.typed_ports import FivePaisaAccountSessionAdapter
 from tests.conftest import build_dummy_jwt, load_golden
 
 
@@ -151,8 +152,12 @@ def test_official_headers_wcf_envelope_and_two_step_totp_access_token_exchange()
     )
     try:
         assert feed.has_credentials() is False
-        resp = feed.authenticate_totp_session()
-        assert resp.get_input_data()["body"]["Status"] == 0
+        # BHS-05: FivePaisaAccountSessionAdapter.refresh_and_bump() must work on fresh TOTP feeds
+        # without requiring a pre-existing request_token!
+        sess_port = FivePaisaAccountSessionAdapter(feed)
+        assert sess_port.session_generation() == 1
+        assert sess_port.refresh_and_bump() is True
+        assert sess_port.session_generation() == 2
         assert feed.has_credentials() is True
         assert feed.get_environment_info()["redirect_server"] == "B"
         assert len(captured) == 2
@@ -166,3 +171,17 @@ def test_official_headers_wcf_envelope_and_two_step_totp_access_token_exchange()
         }
     finally:
         feed.disconnect()
+
+    # BHS-05: JWT minted 2 days ago (via `iat`) must be detected as expired by 23:59 IST cut
+    stale_iat = int((datetime.now(UTC) - timedelta(days=2)).timestamp())
+    stale_feed = FivePaisaRequestDataStock(
+        environment="paper",
+        app_key="DEMO_APP_KEY",
+        client_code="59999999",
+        access_token=build_dummy_jwt(redirect_server="C", iat=stale_iat),
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        assert stale_feed.has_credentials() is False
+    finally:
+        stale_feed.disconnect()

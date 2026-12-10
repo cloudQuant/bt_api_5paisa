@@ -48,9 +48,11 @@ from bt_api_5paisa.auth import (
     build_oauth_login_url,
     build_totp_login_payload,
     extract_5paisa_credentials,
+    extract_jwt_issued_at_utc,
     extract_jwt_redirect_server,
     extract_request_token_from_redirect,
     has_exchangeable_request_token,
+    has_headless_totp_session_credentials,
     has_totp_login_credentials,
     has_usable_5paisa_session,
     is_token_expired_by_ist_day_end,
@@ -213,6 +215,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         self._http_client.close()
 
         try:
+            self._session_lock = threading.RLock()
             self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
             redirect_srv = binding.public_metadata.get("redirect_server")
             self._params = FivePaisaExchangeDataStock(
@@ -229,8 +232,9 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
             self.paper: bool = self._params.paper
             self._profile: FivePaisaEndpointProfile = self._params.profile
             self._credential_binding: CredentialBinding = binding
+            init_jwt_iat = extract_jwt_issued_at_utc(binding.extra_secrets.get("access_token"))
             self._token_issued_at_utc: datetime | None = (
-                datetime.now(UTC) if has_usable_5paisa_session(binding) else None
+                (init_jwt_iat or datetime.now(UTC)) if has_usable_5paisa_session(binding) else None
             )
             self._rate_limiter = (
                 rate_limiter if rate_limiter is not None else build_default_5paisa_rate_limiter()
@@ -256,7 +260,6 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
                 transport=async_transport,
             )
             self._wire_local = threading.local()
-            self._session_lock = threading.RLock()
             self._is_closed = False
             self._connected = True
         except BaseException:
@@ -283,7 +286,8 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
 
     @property
     def credential_binding(self) -> CredentialBinding:
-        return self._credential_binding
+        with self._session_lock:
+            return self._credential_binding
 
     @property
     def environment(self) -> FivePaisaEnvironment:
@@ -295,36 +299,51 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
 
     @property
     def client_code(self) -> str:
-        return (
-            str(self._credential_binding.public_metadata.get("client_code") or "").strip().upper()
-        )
+        binding = self.credential_binding
+        return str(binding.public_metadata.get("client_code") or "").strip().upper()
 
     @property
     def access_token(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("access_token") or "").strip()
+        binding = self.credential_binding
+        return str(binding.extra_secrets.get("access_token") or "").strip()
 
     @property
     def request_token(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("request_token") or "").strip()
+        binding = self.credential_binding
+        return str(binding.extra_secrets.get("request_token") or "").strip()
 
     def has_credentials(self) -> bool:
-        if self._is_closed:
+        with self._session_lock:
+            if self._is_closed:
+                return False
+            binding = self._credential_binding
+            issued_at = self._token_issued_at_utc
+        if not has_usable_5paisa_session(binding):
             return False
-        if not has_usable_5paisa_session(self._credential_binding):
-            return False
-        if self._token_issued_at_utc is None:
+        if issued_at is None:
             return True
+        tok = str(binding.extra_secrets.get("access_token") or "").strip() or None
         return not is_token_expired_by_ist_day_end(
-            self._token_issued_at_utc,
+            issued_at,
             now_utc=datetime.now(UTC),
-            access_token=self.access_token or None,
+            access_token=tok,
         )
 
     def has_exchangeable_token(self) -> bool:
-        return (not self._is_closed) and has_exchangeable_request_token(self._credential_binding)
+        with self._session_lock:
+            return (not self._is_closed) and has_exchangeable_request_token(
+                self._credential_binding
+            )
 
     def has_totp_credentials(self) -> bool:
-        return (not self._is_closed) and has_totp_login_credentials(self._credential_binding)
+        with self._session_lock:
+            return (not self._is_closed) and has_totp_login_credentials(self._credential_binding)
+
+    def has_headless_totp_session(self) -> bool:
+        with self._session_lock:
+            return (not self._is_closed) and has_headless_totp_session_credentials(
+                self._credential_binding
+            )
 
     def is_connected(self) -> bool:
         return self._connected and not self._is_closed
@@ -347,7 +366,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         await self.async_http_engine.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
-        redirect_srv = self._credential_binding.public_metadata.get("redirect_server")
+        redirect_srv = self.credential_binding.public_metadata.get("redirect_server")
         ws_url = resolve_5paisa_ws_base_url(
             environment=self._environment,
             redirect_server=redirect_srv,
@@ -408,14 +427,15 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
                 else f"/{endpoint_key_or_path}"
             )
 
+        binding = self.credential_binding
         headers = build_5paisa_headers(
-            self._credential_binding,
+            binding,
             include_authorization=include_authorization,
         )
         wire_body: dict[str, Any] | None = None
         if resolved_method.upper() != "GET" and body is not None:
             if wrap_wcf and not ("head" in body and "body" in body):
-                wire_body = build_5paisa_wcf_envelope(self._credential_binding, body)
+                wire_body = build_5paisa_wcf_envelope(binding, body)
             else:
                 wire_body = dict(body)
         return resolved_method.upper(), resolved_path, headers, wire_body
@@ -546,7 +566,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         try:
             resp = client.get(url, headers={"Accept": "text/csv,application/json,*/*"})
         except Exception as exc:
-            safe_err = redact_5paisa_sensitive_data(str(exc), self._credential_binding)
+            safe_err = redact_5paisa_sensitive_data(str(exc), self.credential_binding)
             raise RequestFailedError(venue="5PAISA", message=safe_err) from None
         if resp.status_code == 429:
             raise UnifiedRateLimitError(venue="5PAISA", response=resp.text)
@@ -576,10 +596,11 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         state: str | None = None,
     ) -> str:
         """Return official 5paisa OAuth WebVendorLogin URL (`VendorKey`, `ResponseURL`, `State`)."""
-        if not self._credential_binding.api_key:
+        binding = self.credential_binding
+        if not binding.api_key:
             raise ContractError("[5PAISA] app_key (VendorKey) is required for OAuth login URL")
         return build_oauth_login_url(
-            self._credential_binding.api_key,
+            binding.api_key,
             redirect_url=redirect_url,
             state=state,
             environment=self._environment,
@@ -632,7 +653,8 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
             self.http_engine.binding = self._credential_binding
             self.async_http_engine.binding = self._credential_binding
             if access_token is not None and access_token.strip():
-                self._token_issued_at_utc = datetime.now(UTC)
+                norm_jwt = extra.get("access_token")
+                self._token_issued_at_utc = extract_jwt_issued_at_utc(norm_jwt) or datetime.now(UTC)
 
     def totp_login(
         self,
@@ -643,7 +665,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
     ) -> RequestData:
         """Call official `POST /VendorsAPI/Service1.svc/TOTPLogin` to obtain `RequestToken`."""
         envelope = build_totp_login_payload(
-            self._credential_binding,
+            self.credential_binding,
             client_code=client_code,
             totp=totp,
             pin=pin,
@@ -677,7 +699,7 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
     ) -> RequestData:
         """Call official `POST /VendorsAPI/Service1.svc/GetAccessToken` to obtain `AccessToken`."""
         envelope = build_access_token_payload(
-            self._credential_binding,
+            self.credential_binding,
             request_token=request_token,
             encryption_key=encryption_key,
             user_id=user_id,

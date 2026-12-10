@@ -46,9 +46,11 @@ __all__ = [
     "build_totp_login_payload",
     "decode_5paisa_jwt_claims",
     "extract_5paisa_credentials",
+    "extract_jwt_issued_at_utc",
     "extract_jwt_redirect_server",
     "extract_request_token_from_redirect",
     "has_exchangeable_request_token",
+    "has_headless_totp_session_credentials",
     "has_totp_login_credentials",
     "has_usable_5paisa_session",
     "is_token_expired_by_ist_day_end",
@@ -102,6 +104,20 @@ def extract_jwt_redirect_server(token: str | None) -> str | None:
     return None
 
 
+def extract_jwt_issued_at_utc(token: str | None) -> datetime | None:
+    """Extract numeric `iat` claim as UTC `datetime` when present on a 5paisa JWT."""
+    if not token:
+        return None
+    claims = decode_5paisa_jwt_claims(token)
+    iat_val = claims.get("iat")
+    if isinstance(iat_val, int | float) and not isinstance(iat_val, bool) and float(iat_val) > 0:
+        try:
+            return datetime.fromtimestamp(float(iat_val), tz=UTC)
+        except (OSError, OverflowError, ValueError):
+            return None
+    return None
+
+
 def is_token_expired_by_ist_day_end(
     issued_at_utc: datetime,
     *,
@@ -118,17 +134,25 @@ def is_token_expired_by_ist_day_end(
         if now_utc is not None and now_utc.tzinfo is not None
         else (now_utc.replace(tzinfo=UTC) if now_utc is not None else datetime.now(UTC))
     )
+    eff_issued_utc = (
+        issued_at_utc.astimezone(UTC)
+        if issued_at_utc.tzinfo is not None
+        else issued_at_utc.replace(tzinfo=UTC)
+    )
     if access_token:
         claims = decode_5paisa_jwt_claims(access_token)
         exp_val = claims.get("exp")
-        if isinstance(exp_val, int | float) and current_utc.timestamp() >= float(exp_val):
+        if (
+            isinstance(exp_val, int | float)
+            and not isinstance(exp_val, bool)
+            and current_utc.timestamp() >= float(exp_val)
+        ):
             return True
+        jwt_iat = extract_jwt_issued_at_utc(access_token)
+        if jwt_iat is not None and jwt_iat < eff_issued_utc:
+            eff_issued_utc = jwt_iat
 
-    issued = (
-        issued_at_utc.astimezone(IST_TIMEZONE)
-        if issued_at_utc.tzinfo is not None
-        else issued_at_utc.replace(tzinfo=UTC).astimezone(IST_TIMEZONE)
-    )
+    issued = eff_issued_utc.astimezone(IST_TIMEZONE)
     current_ist = current_utc.astimezone(IST_TIMEZONE)
     if current_ist.date() > issued.date():
         return True
@@ -257,6 +281,15 @@ def has_totp_login_credentials(binding: CredentialBinding) -> bool:
         and binding.public_metadata.get("client_code")
         and (binding.passphrase or binding.extra_secrets.get("pin"))
         and binding.extra_secrets.get("totp")
+    )
+
+
+def has_headless_totp_session_credentials(binding: CredentialBinding) -> bool:
+    """Return True when full two-step headless `TOTPLogin -> GetAccessToken` slots exist."""
+    return bool(
+        has_totp_login_credentials(binding)
+        and (binding.api_secret or binding.extra_secrets.get("encryption_key"))
+        and binding.public_metadata.get("user_id")
     )
 
 

@@ -24,9 +24,17 @@ def load_golden(filename: str) -> Any:
     return json.loads(load_golden_text(filename))
 
 
-def build_dummy_jwt(redirect_server: str = "C", exp: int = 4102444800) -> str:
+def build_dummy_jwt(
+    redirect_server: str = "C",
+    exp: int = 4102444800,
+    *,
+    iat: int | None = None,
+) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
-    payload_bytes = json.dumps({"RedirectServer": redirect_server, "exp": exp}).encode("utf-8")
+    claims: dict[str, Any] = {"RedirectServer": redirect_server, "exp": exp}
+    if iat is not None:
+        claims["iat"] = iat
+    payload_bytes = json.dumps(claims).encode("utf-8")
     payload = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
     return f"{header}.{payload}.scrubbed_sig"
 

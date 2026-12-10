@@ -15,6 +15,7 @@ Implements all 6 neutral L0 provider ports from `bt_api_base.contracts.ports`:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -56,59 +57,67 @@ class FivePaisaAccountSessionAdapter(AccountSessionPort):
 
     def __init__(self, feed: FivePaisaRequestDataStock) -> None:
         self._feed = feed
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            self._verified_ok = False
+            return self._generation
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def refresh_and_bump(self) -> bool:
-        """Re-authenticate via `GetAccessToken` / `TOTPLogin` and bump generation."""
-        if self._feed.is_closed:
-            self._verified_ok = False
-            return False
-        try:
-            if self._feed.has_totp_credentials() and self._feed.has_exchangeable_token():
-                resp = self._feed.authenticate_totp_session()
-            elif self._feed.has_exchangeable_token():
-                resp = self._feed.exchange_access_token()
-            else:
+        """Re-authenticate via `TOTPLogin -> GetAccessToken` or `GetAccessToken` and bump."""
+        with self._lock:
+            if self._feed.is_closed:
                 self._verified_ok = False
                 return False
-            raw = resp.get_input_data()
-            ok = is_5paisa_payload_success(raw)
-            if ok:
-                self._generation += 1
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+            try:
+                if self._feed.has_headless_totp_session():
+                    resp = self._feed.authenticate_totp_session()
+                elif self._feed.has_exchangeable_token():
+                    resp = self._feed.exchange_access_token()
+                else:
+                    self._verified_ok = False
+                    return False
+                raw = resp.get_input_data()
+                ok = is_5paisa_payload_success(raw)
+                if ok:
+                    self._generation += 1
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def verify_once(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.get_margin()
-            raw = resp.get_input_data()
-            body = extract_body_mapping(raw)
-            ok = is_5paisa_payload_success(raw) and isinstance(body.get("EquityMargin"), list)
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.get_margin()
+                raw = resp.get_input_data()
+                body = extract_body_mapping(raw)
+                ok = is_5paisa_payload_success(raw) and isinstance(
+                    body.get("EquityMargin"), list | tuple
+                )
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def is_ready(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            return False
-        return self._verified_ok
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                return False
+            return self._verified_ok
 
 
 class FivePaisaMarketSessionAdapter(MarketSessionProviderPort):
@@ -210,8 +219,8 @@ class FivePaisaOrderPositionEvidenceAdapter(OrderPositionEvidencePort):
             pos_body = extract_body_mapping(pos_raw)
             ord_list = ord_body.get("OrderBookDetail")
             pos_list = pos_body.get("NetPositionDetail")
-            return (ord_list is None or isinstance(ord_list, list)) and (
-                pos_list is None or isinstance(pos_list, list)
+            return (ord_list is None or isinstance(ord_list, list | tuple)) and (
+                pos_list is None or isinstance(pos_list, list | tuple)
             )
         except Exception:
             return False
