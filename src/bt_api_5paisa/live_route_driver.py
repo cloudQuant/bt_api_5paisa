@@ -104,6 +104,7 @@ __all__ = [
     "create_fivepaisa_live_route_driver",
 ]
 
+_K = TypeVar("_K")
 _T = TypeVar("_T")
 _MAX_SNAPSHOT_CACHE = 512
 
@@ -136,6 +137,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
         self._lock = threading.RLock()
         self._closed = False
         self._codec = FivePaisaSymbolCodec("STK")
+        self._owns_feed: bool = feed is None
 
         rc_env = getattr(route_config, "environment", None)
         opt_env = self._options.get("environment")
@@ -222,7 +224,8 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             and not uses_mock
             and not allow_prod_write
         ):
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[5PAISA] Live production writes require options['allow_production_write']='true'"
             )
@@ -239,7 +242,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Isolated local paper ledger state
@@ -296,6 +299,19 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                 f"(daily 23:59 IST expiry) for {method_name}"
             )
 
+    def _row_belongs_to_active_client(self, row: Mapping[str, Any]) -> bool:
+        """Verify row `ClientCode` / `OrderRequesterCode` matches authenticated `client_code`."""
+        expected_cc = self._feed.client_code
+        if not expected_cc:
+            return True
+        raw_cc = row.get("ClientCode") or row.get("OrderRequesterCode")
+        if raw_cc is None:
+            return True
+        row_cc = str(raw_cc).strip().upper()
+        if not row_cc:
+            return True
+        return row_cc == expected_cc
+
     def _call_remote_read(self, reason: str, fn: Callable[[], _T]) -> _T:
         try:
             return fn()
@@ -329,8 +345,8 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
     @staticmethod
     def _cache_put_locked(
-        cache: OrderedDict[str, _T],
-        key: str,
+        cache: OrderedDict[_K, _T],
+        key: _K,
         value: _T,
     ) -> None:
         cache[key] = value
@@ -345,6 +361,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
         return self._codec.to_native_symbol(symbol)
 
     def subscribe_symbols_batch(self, symbols: Sequence[str]) -> tuple[str, ...]:
+        self._ensure_open()
         added: list[str] = []
         with self._lock:
             for sym in symbols:
@@ -386,6 +403,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
     # Offline / Local Paper Deterministic Seeding Hooks
     # ------------------------------------------------------------------
     def seed_ticker(self, ticker: TickerSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(ticker.symbol)
         if (
             ticker.bid_price is not None
@@ -416,6 +434,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(book.symbol)
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
@@ -429,12 +448,15 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             self._cache_put_locked(self._books, canon, normalized)
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(symbol)
         resolve_5paisa_candle_interval(timeframe)
+        bar_key = (canon, timeframe.strip().lower())
         with self._lock:
-            self._bars[(canon, timeframe.strip().lower())] = tuple(bars)
+            self._cache_put_locked(self._bars, bar_key, tuple(bars))
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             for b in balances:
                 if b.currency.upper() == "INR":
@@ -445,6 +467,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                     }
 
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             self._paper_positions.clear()
             self._paper_short_margin_by_pos.clear()
@@ -468,6 +491,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
     def load_scrip_master_specs(self, rows_or_csv: Any) -> int:
         """Ingest `ScripMaster` CSV or row dicts into instrument spec cache."""
+        self._ensure_open()
         projected = project_5paisa_instrument_rules(rows_or_csv, market_type="STK")
         now_mono = time.monotonic()
         with self._lock:
@@ -630,6 +654,8 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
         with self._lock:
             seeded = self._tickers.get(canon)
+            if seeded is not None:
+                self._tickers.move_to_end(canon)
         if seeded is not None:
             return seeded
         spec = self.get_instrument_spec(canon)
@@ -682,6 +708,8 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
         with self._lock:
             seeded = self._books.get(canon)
+            if seeded is not None:
+                self._books.move_to_end(canon)
         if seeded is not None:
             return OrderBookSnapshot(
                 route=seeded.route,
@@ -712,6 +740,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             raise ContractError(f"[5PAISA] limit must be a positive integer, got {limit!r}")
         canon = self.canonical_symbol(symbol)
         resolve_5paisa_candle_interval(timeframe)
+        bar_key = (canon, timeframe.strip().lower())
 
         if self.is_remote_backend:
             self._require_remote_credentials("get_bars")
@@ -728,11 +757,13 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             )
             sliced = bars[-min(limit, 2000) :]
             with self._lock:
-                self._bars[(canon, timeframe.strip().lower())] = sliced
+                self._cache_put_locked(self._bars, bar_key, sliced)
             return sliced
 
         with self._lock:
-            seeded = self._bars.get((canon, timeframe.strip().lower()))
+            seeded = self._bars.get(bar_key)
+            if seeded is not None:
+                self._bars.move_to_end(bar_key)
         if seeded is not None:
             return seeded[-min(limit, 2000) :]
         return ()
@@ -833,7 +864,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             now_utc = datetime.now(UTC)
             out: list[PositionSnapshot] = []
             for row in raw_rows:
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not self._row_belongs_to_active_client(row):
                     continue
                 exch = str(row.get("Exch") or "").strip().upper()
                 exch_type = str(row.get("ExchType") or "").strip().upper()
@@ -913,7 +944,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
         now_utc = datetime.now(UTC)
         out: list[PositionSnapshot] = []
         for row in raw_rows:
-            if not isinstance(row, Mapping):
+            if not isinstance(row, Mapping) or not self._row_belongs_to_active_client(row):
                 continue
             qty = to_decimal(row.get("Quantity"), "0")
             if qty <= Decimal("0"):
@@ -988,7 +1019,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
             active: list[OrderSnapshot] = []
             for row in raw_rows:
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not self._row_belongs_to_active_client(row):
                     continue
                 exch = str(row.get("Exch") or "N").strip().upper()
                 exch_type = str(row.get("ExchType") or "C").strip().upper()
@@ -1041,7 +1072,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                         exch_oid=eoid or None,
                         broker_oid=boid or None,
                         remote_oid=roid,
-                        coid_str=coid or prim,
+                        coid_str=coid or "",
                         snap=snap,
                         strategy_id=strat,
                     )
@@ -1086,7 +1117,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
 
             matching: list[tuple[int, FillSnapshot]] = []
             for row in raw_rows:
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not self._row_belongs_to_active_client(row):
                     continue
                 exch = str(row.get("Exch") or "").strip().upper()
                 exch_type = str(row.get("ExchType") or "").strip().upper()
@@ -1222,46 +1253,50 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                 )
                 body = extract_body_mapping(payload)
                 rows = body.get("OrdStatusResLst")
-                if isinstance(rows, list) and rows and isinstance(rows[0], Mapping):
-                    row0 = rows[0]
-                    eoid = str(row0.get("ExchOrderID") or "").strip()
-                    if eoid == "0":
-                        eoid = ""
-                    eff_oid = eoid or (prior.order_id if prior is not None else remote_oid)
-                    coid_out = (
-                        coid_clean
-                        or (prior.client_order_id if prior is not None else None)
-                        or remote_oid
-                    )
-                    strat_out = prior.strategy_id if prior is not None else None
-                    snap = project_5paisa_order_snapshot(
-                        row0,
-                        route=self.descriptor.route_key,
-                        account_id=account_id,
-                        codec=self._codec,
-                        symbol_fallback=canon,
-                        fallback_order_id=eff_oid,
-                        client_order_id=coid_out,
-                        strategy_id=strat_out,
-                        fallback_side=prior.side if prior is not None else OrderSide.BUY,
-                        fallback_order_type=prior.order_type if prior is not None else None,
-                    )
-                    if snap.symbol == canon:
-                        self._direct_writer._record_tracked_order(
-                            primary_oid=eff_oid,
-                            exch_oid=eoid or None,
-                            broker_oid=(
-                                str(prior.venue_extensions.get("broker_order_id"))
-                                if prior is not None
-                                and prior.venue_extensions.get("broker_order_id")
-                                else None
-                            ),
-                            remote_oid=remote_oid,
-                            coid_str=coid_out,
-                            snap=snap,
-                            strategy_id=strat_out,
+                if isinstance(rows, list):
+                    for row0 in rows:
+                        if not isinstance(row0, Mapping) or not self._row_belongs_to_active_client(
+                            row0
+                        ):
+                            continue
+                        eoid = str(row0.get("ExchOrderID") or "").strip()
+                        if eoid == "0":
+                            eoid = ""
+                        eff_oid = eoid or (prior.order_id if prior is not None else remote_oid)
+                        coid_out = (
+                            coid_clean
+                            or (prior.client_order_id if prior is not None else None)
+                            or remote_oid
                         )
-                        return snap
+                        strat_out = prior.strategy_id if prior is not None else None
+                        snap = project_5paisa_order_snapshot(
+                            row0,
+                            route=self.descriptor.route_key,
+                            account_id=account_id,
+                            codec=self._codec,
+                            symbol_fallback=canon,
+                            fallback_order_id=eff_oid,
+                            client_order_id=coid_out,
+                            strategy_id=strat_out,
+                            fallback_side=prior.side if prior is not None else OrderSide.BUY,
+                            fallback_order_type=prior.order_type if prior is not None else None,
+                        )
+                        if snap.symbol == canon:
+                            self._direct_writer._record_tracked_order(
+                                primary_oid=eff_oid,
+                                exch_oid=eoid or None,
+                                broker_oid=(
+                                    str(prior.venue_extensions.get("broker_order_id"))
+                                    if prior is not None
+                                    and prior.venue_extensions.get("broker_order_id")
+                                    else None
+                                ),
+                                remote_oid=remote_oid,
+                                coid_str=coid_out,
+                                snap=snap,
+                                strategy_id=strat_out,
+                            )
+                            return snap
 
             # 2. Fallback: scan `V4/OrderBook` by `ExchOrderID`, `BrokerOrderId`, or `RemoteOrderID`
             book_resp = self._call_remote_read("order_book_unavailable", self._feed.get_order_book)
@@ -1272,7 +1307,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             rows = book_body.get("OrderBookDetail")
             if isinstance(rows, list):
                 for row in rows:
-                    if not isinstance(row, Mapping):
+                    if not isinstance(row, Mapping) or not self._row_belongs_to_active_client(row):
                         continue
                     r_eoid = str(row.get("ExchOrderID") or "").strip()
                     if r_eoid == "0":
@@ -1324,7 +1359,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
                                     exch_oid=r_eoid or None,
                                     broker_oid=r_boid or None,
                                     remote_oid=r_roid or None,
-                                    coid_str=coid_fb or prim,
+                                    coid_str=coid_fb or "",
                                     snap=snap,
                                     strategy_id=strat_fb,
                                 )
@@ -1362,7 +1397,9 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+            owns_feed = self._owns_feed
+        if owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self
