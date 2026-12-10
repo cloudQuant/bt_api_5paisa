@@ -685,3 +685,134 @@ def test_l2_bt_api_discovery_and_execution_integration() -> None:
         assert canceled.status == WriteStatus.SENT
         assert canceled.order is not None
         assert canceled.order.status == OrderLifecycleStatus.CANCELED
+
+
+def test_ocr05_paper_short_collateral_conservation_and_stop_order_triggers() -> None:
+    """OCR-05: Naked short locks 100% collateral (zero phantom equity inflation), short cover
+    settles exact realized PnL, STOP_LIMIT/STOP_MARKET trigger only at stop_price, and
+    duplicate active client_order_id / cross-symbol mutations fail closed."""
+    manifest = build_manifest()
+    desc = manifest.routes["5PAISA___STK"]
+
+    with FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "10000"},
+        ),
+    ) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="5PAISA___STK",
+                symbol="N:C:1660",
+                last_price=Decimal("500.00"),
+                bid_price=Decimal("500.00"),
+                ask_price=Decimal("500.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # 1. Naked SELL exceeding 10000 INR equity (25 shares @ 500 = 12500) rejected
+        over_short = drv.send_single_write(
+            _driver_grant(drv, intent_id="ocr05-over", client_order_id="S-OVER"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("25"),
+                quantity_unit="shares",
+                client_order_id="S-OVER",
+            ),
+        )
+        assert over_short.status == WriteStatus.DEFINITE_REJECT
+        assert over_short.error_code == "INSUFFICIENT_MARGIN"
+
+        # 2. Naked SELL 10 shares @ 500.00 -> locks 5000.00 collateral; total stays 10000.00!
+        short_open = drv.send_single_write(
+            _driver_grant(drv, intent_id="ocr05-s1", client_order_id="S-OPEN"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                client_order_id="S-OPEN",
+            ),
+        )
+        assert short_open.status == WriteStatus.SENT
+        bal_short = drv.fetch_balances("59999999")[0]
+        assert bal_short.available == Decimal("5000.00")
+        assert bal_short.locked == Decimal("5000.00")
+        assert bal_short.total == Decimal("10000.00")
+        pos_short = drv.fetch_positions("59999999")
+        assert len(pos_short) == 1
+        assert pos_short[0].position_side == "SHORT"
+        assert pos_short[0].quantity == Decimal("10")
+
+        # 3. Place BUY STOP_LIMIT cover (stop_price=510.00, price=512.00): stays OPEN at last=500!
+        sl_cover = drv.send_single_write(
+            _driver_grant(drv, intent_id="ocr05-sl", client_order_id="S-STOP-COV"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("512.00"),
+                stop_price=Decimal("510.00"),
+                client_order_id="S-STOP-COV",
+            ),
+        )
+        assert sl_cover.status == WriteStatus.SENT
+        assert sl_cover.order is not None
+        assert sl_cover.order.status == OrderLifecycleStatus.OPEN
+        assert sl_cover.order.venue_extensions["stop_triggered"] is False
+
+        # Duplicate active client_order_id & cross-symbol cancel rejected
+        dup_paper = drv.send_single_write(
+            _driver_grant(drv, intent_id="ocr05-dup", client_order_id="S-STOP-COV"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1"),
+                quantity_unit="shares",
+                price=Decimal("480.00"),
+                client_order_id="S-STOP-COV",
+            ),
+        )
+        assert dup_paper.status == WriteStatus.DEFINITE_REJECT
+        assert dup_paper.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+
+        cross_cancel = drv.send_single_write(
+            _driver_grant(drv, intent_id="ocr05-xcan"),
+            "cancel_order",
+            CancelOrderRequest(symbol="N:C:2885", client_order_id="S-STOP-COV"),
+        )
+        assert cross_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert cross_cancel.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        # 4. Market rallies to 510.50 (>= stop 510.00, <= limit 512.00) -> triggers & fills!
+        # Realized loss on 10 shares shorted @ 500.00 covered @ 510.50 = -105 -> total = 9895.00!
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="5PAISA___STK",
+                symbol="N:C:1660",
+                last_price=Decimal("510.50"),
+                bid_price=Decimal("510.45"),
+                ask_price=Decimal("510.50"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        assert drv.fetch_open_orders("59999999") == ()
+        assert drv.fetch_positions("59999999") == ()
+        bal_flat = drv.fetch_balances("59999999")[0]
+        assert bal_flat.locked == Decimal("0.00")
+        assert bal_flat.available == Decimal("9895.00")
+        assert bal_flat.total == Decimal("9895.00")

@@ -249,6 +249,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_margin_by_pos: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
@@ -446,6 +447,7 @@ class FivePaisaLiveRouteDriver(FivePaisaPaperExecutionMixin):
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
         with self._lock:
             self._paper_positions.clear()
+            self._paper_short_margin_by_pos.clear()
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
