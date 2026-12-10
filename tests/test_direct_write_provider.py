@@ -260,3 +260,56 @@ def test_amend_rejects_negative_or_zero_limit_price_and_preserves_stop_loss() ->
         assert modify_bodies[0]["DisQty"] == 2
     finally:
         feed.disconnect()
+
+
+def test_order_rate_limiter_isolated_from_50_rpm_and_wcf_xhtml_classified() -> None:
+    """BHS-04: *OrderRequest must not consume the 50/min non-order bucket, and HTTP-200 WCF
+    XHTML responses must map to 5P_WCF_REQUEST_ERROR with 1 attempt."""
+    from bt_api_5paisa.feeds.request_base import build_default_5paisa_rate_limiter
+
+    limiter = build_default_5paisa_rate_limiter()
+    # Exhaust 50/min V1 non-order bucket completely with MarketFeed
+    for _ in range(50):
+        assert limiter.acquire("POST", "/VendorsAPI/Service1.svc/V1/MarketFeed") is True
+    assert limiter.acquire("POST", "/VendorsAPI/Service1.svc/V1/MarketFeed") is False
+
+    # Order placement/amend/cancel MUST still succeed under their dedicated 10/s & 600/min buckets!
+    assert limiter.acquire("POST", "/VendorsAPI/Service1.svc/V1/PlaceOrderRequest") is True
+    assert limiter.acquire("POST", "/VendorsAPI/Service1.svc/V1/ModifyOrderRequest") is True
+    assert limiter.acquire("POST", "/VendorsAPI/Service1.svc/V1/CancelOrderRequest") is True
+
+    specs = build_default_5paisa_specs()
+    xhtml_calls = 0
+
+    def xhtml_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal xhtml_calls
+        xhtml_calls += 1
+        return httpx.Response(
+            200,
+            text="<html><body><div id='content'>Request Error</div></body></html>",
+            headers={"Content-Type": "text/html"},
+        )
+
+    feed_xhtml = make_mock_5paisa_feed(xhtml_handler)
+    writer_xhtml = FivePaisaDirectWriteProvider(
+        feed_xhtml, route="5PAISA___STK", spec_resolver=specs.get
+    )
+    try:
+        out_xhtml = writer_xhtml.send_single_write(
+            make_write_grant(intent_id="i-xhtml"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:2885",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1"),
+                quantity_unit="shares",
+                price=Decimal("2950.00"),
+            ),
+        )
+        assert xhtml_calls == 1
+        assert out_xhtml.status == WriteStatus.EXECUTION_UNKNOWN
+        assert out_xhtml.execution_unknown is True
+        assert out_xhtml.error_code == "5P_WCF_REQUEST_ERROR"
+    finally:
+        feed_xhtml.disconnect()

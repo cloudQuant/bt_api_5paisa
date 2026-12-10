@@ -709,6 +709,8 @@ class FivePaisaDirectWriteProvider:
             raise exc
         if isinstance(exc, AmbiguousWriteError):
             return self._unknown(grant, native_id, "EXECUTION_UNKNOWN", exc)
+        if isinstance(exc, json.JSONDecodeError | UnicodeError):
+            return self._unknown(grant, native_id, "5P_WCF_REQUEST_ERROR", exc)
         if isinstance(exc, UnifiedRateLimitError):
             return self._reject(grant, native_id, "5P_10_OPS_RATE_LIMIT", exc)
         if isinstance(exc, RequestFailedError):
@@ -1473,7 +1475,7 @@ class FivePaisaDirectWriteProvider:
                 return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
             except (json.JSONDecodeError, UnicodeError) as dec_exc:
                 if wire_state.entered:
-                    return self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", dec_exc)
+                    return self._classify_exception(dec_exc, grant=grant, native_id=native_id)
                 return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", dec_exc)
             except (TypeError, ValueError, ContractError) as val_exc:
                 if wire_state.entered:
