@@ -43,6 +43,8 @@ _REMOTE_OID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _TIME_ONLY_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
 
 FIVEPAISA_MAX_REMOTE_ORDER_ID_LEN = 32
+MAX_DECIMAL_STR_LEN = 64
+MAX_DECIMAL_ABS_EXPONENT = 28
 ALLOWED_5PAISA_QUANTITY_UNITS: frozenset[str] = frozenset({"shares", "lots", "base"})
 
 # Official V2 Historical intervals -> `(api_interval, interval_seconds, max_days)`
@@ -81,6 +83,8 @@ _IST_DATETIME_FORMATS: tuple[str, ...] = (
 __all__ = [
     "ALLOWED_5PAISA_QUANTITY_UNITS",
     "FIVEPAISA_MAX_REMOTE_ORDER_ID_LEN",
+    "MAX_DECIMAL_ABS_EXPONENT",
+    "MAX_DECIMAL_STR_LEN",
     "TIMEFRAME_TO_5PAISA_INTERVAL",
     "build_5paisa_normalization_spec",
     "derive_5paisa_remote_order_id",
@@ -89,6 +93,8 @@ __all__ = [
     "is_fill_after_cursor",
     "parse_5paisa_fills_cursor",
     "parse_5paisa_timestamp_utc",
+    "parse_strict_bool",
+    "parse_strict_int",
     "parse_wcf_epoch_ms",
     "resolve_5paisa_candle_interval",
     "resolve_order_quantity_shares",
@@ -108,17 +114,28 @@ def build_5paisa_normalization_spec() -> VenueNormalizationSpec:
     )
 
 
+def _check_decimal_bounds(dec: Decimal, *, raw: Any) -> Decimal:
+    if not dec.is_finite():
+        raise ContractError(f"[5PAISA] Non-finite numeric value {raw!r}")
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int) or abs(exp) > MAX_DECIMAL_ABS_EXPONENT:
+        raise ContractError(f"[5PAISA] Numeric exponent out of bounds in {raw!r}")
+    if dec != Decimal("0") and abs(dec.adjusted()) > MAX_DECIMAL_ABS_EXPONENT:
+        raise ContractError(f"[5PAISA] Numeric magnitude out of bounds in {raw!r}")
+    return dec
+
+
 def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
-    """Convert numeric/string input to exact finite `Decimal`."""
+    """Convert numeric/string input to exact bounded finite `Decimal`."""
     if raw is None or isinstance(raw, bool):
         if default is None:
             raise ContractError(f"[5PAISA] Cannot convert {raw!r} to Decimal")
         return Decimal(default)
     if isinstance(raw, Decimal):
-        if not raw.is_finite():
-            raise ContractError(f"[5PAISA] Non-finite Decimal value: {raw!r}")
-        return raw
+        return _check_decimal_bounds(raw, raw=raw)
     if isinstance(raw, int):
+        if abs(raw) >= 10 ** (MAX_DECIMAL_ABS_EXPONENT + 1):
+            raise ContractError(f"[5PAISA] Integer magnitude out of bounds: {raw!r}")
         return Decimal(raw)
     text = str(raw) if isinstance(raw, float) else str(raw).strip()
     if text.startswith("- ") or text.startswith("+ "):
@@ -128,15 +145,44 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
         if default is None:
             raise ContractError("[5PAISA] Empty string cannot convert to Decimal")
         return Decimal(default)
+    if len(text) > MAX_DECIMAL_STR_LEN:
+        raise ContractError(
+            f"[5PAISA] Numeric string length ({len(text)}) exceeds {MAX_DECIMAL_STR_LEN} limit"
+        )
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
         if default is None:
             raise ContractError(f"[5PAISA] Invalid Decimal text {raw!r}") from exc
         return Decimal(default)
-    if not dec.is_finite():
-        raise ContractError(f"[5PAISA] Non-finite numeric value {raw!r}")
-    return dec
+    return _check_decimal_bounds(dec, raw=raw)
+
+
+def parse_strict_bool(value: Any, *, field_name: str = "boolean") -> bool:
+    """Parse boolean strictly without `bool('false') == True` trap."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise ContractError(f"[5PAISA] {field_name} must be boolean, got {value!r}")
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes", "y"}:
+            return True
+        if norm in {"false", "0", "no", "n"}:
+            return False
+    raise ContractError(f"[5PAISA] {field_name} must be boolean, got {value!r}")
+
+
+def parse_strict_int(value: Any, *, field_name: str = "integer") -> int:
+    """Parse exact integer while rejecting `bool`, floats with fractions, and exponent bombs."""
+    if value is None or isinstance(value, bool):
+        raise ContractError(f"[5PAISA] {field_name} must be an integer, got {value!r}")
+    dec = to_decimal(value, default=None)
+    if dec != dec.to_integral_value():
+        raise ContractError(f"[5PAISA] {field_name} must be an exact integer, got {value!r}")
+    return int(dec)
 
 
 def parse_wcf_epoch_ms(raw_ts: Any) -> int | None:
@@ -259,7 +305,7 @@ def resolve_order_quantity_shares(
 ) -> int:
     """Resolve `OrderRequest` quantity into 5paisa integer `Qty` (multiple of `LotSize`)."""
     lot_size = spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
-    qty = request.quantity
+    qty = _check_decimal_bounds(request.quantity, raw=request.quantity)
     if qty <= Decimal("0"):
         raise ContractError("[5PAISA] Order quantity must be > 0")
 

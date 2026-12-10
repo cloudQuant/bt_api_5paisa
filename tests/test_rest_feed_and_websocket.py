@@ -15,6 +15,7 @@ from bt_api_base.contracts.models import (
     TickerSnapshot,
 )
 
+from bt_api_5paisa.normalization import parse_strict_bool, parse_strict_int, to_decimal
 from bt_api_5paisa.websocket import (
     MAX_5PAISA_WS_FRAME_BYTES,
     FivePaisaMarketStream,
@@ -58,11 +59,18 @@ def test_rest_feed_wcf_and_v2_historical_endpoints() -> None:
 
         tick_rd = feed.get_tick("NSE:2885")
         assert tick_rd.get_status() is True
-        tk = tick_rd.get_data()[0].init_data()
+        raw_tk = tick_rd.get_data()[0]
+        # OCR-03: containers returned by RequestData normalize_func are pre-initialized & frozen
+        assert getattr(raw_tk, "_frozen", False) is True
+        with pytest.raises(AttributeError):
+            raw_tk.last_price = 1.0  # type: ignore[misc]
+        tk = raw_tk.init_data()
         assert tk.get_last_price() == pytest.approx(2952.45)
 
         depth_rd = feed.get_depth("N:C:2885")
-        ob = depth_rd.get_data()[0].init_data()
+        raw_ob = depth_rd.get_data()[0]
+        assert getattr(raw_ob, "_frozen", False) is True
+        ob = raw_ob.init_data()
         bids, asks = ob.extract_decimal_levels()
         assert bids[0] == (Decimal("2952.4"), Decimal("120"))
         assert asks[0] == (Decimal("2952.45"), Decimal("95"))
@@ -70,13 +78,32 @@ def test_rest_feed_wcf_and_v2_historical_endpoints() -> None:
         kline_rd = feed.get_kline("N:C:2885", "15m", count=3)
         bars = kline_rd.get_data()
         assert len(bars) == 3
+        assert all(getattr(b, "_frozen", False) is True for b in bars)
 
         bal_rd = feed.get_balance()
-        bal = bal_rd.get_data()[0].init_data()
+        raw_bal = bal_rd.get_data()[0]
+        assert getattr(raw_bal, "_frozen", False) is True
+        bal = raw_bal.init_data()
         assert bal.available_margin == pytest.approx(275499.5)
 
         with pytest.raises(CapabilityNotSupportedError):
             feed.cancel_all()
+
+        # OCR-03: fail-closed make_order validation (no silent BUY fallback, bool/float traps)
+        with pytest.raises(ContractError, match="Unsupported order_type"):
+            feed.make_order("N:C:2885", 10, 2950.0, order_type="sll-limit")
+        with pytest.raises(ContractError, match="Explicit side"):
+            feed.make_order("N:C:2885", 10, 2950.0, order_type="limit")
+        with pytest.raises(ContractError, match="Conflicting side"):
+            feed.make_order("N:C:2885", 10, 2950.0, order_type="buy-limit", side="SELL")
+        with pytest.raises(ContractError, match="exact integer"):
+            feed.make_order("N:C:2885", "10.5", 2950.0, order_type="buy-limit")
+        with pytest.raises(ContractError, match="integer"):
+            feed.make_order("N:C:2885", True, 2950.0, order_type="buy-limit")
+        with pytest.raises(ContractError, match="requires a positive price"):
+            feed.make_order("N:C:2885", 10, None, order_type="buy-limit")
+        with pytest.raises(ContractError, match="stop_loss_price"):
+            feed.make_order("N:C:2885", 10, 2950.0, order_type="buy-stop-limit")
 
         # BHS-01: ScripMaster segment allowlist & historical date range validation
         with pytest.raises(ContractError):
@@ -91,6 +118,22 @@ def test_rest_feed_wcf_and_v2_historical_endpoints() -> None:
             feed.get_historical_candles("N:C:2885", "15m", from_date="2026-99-99")
     finally:
         feed.disconnect()
+
+
+def test_normalization_decimal_bounds_and_strict_primitives() -> None:
+    assert parse_strict_bool(True) is True
+    assert parse_strict_bool("false") is False
+    assert parse_strict_bool("0") is False
+    with pytest.raises(ContractError):
+        parse_strict_bool("maybe")
+    with pytest.raises(ContractError):
+        parse_strict_int(True)
+    with pytest.raises(ContractError):
+        parse_strict_int("12.34")
+    with pytest.raises(ContractError, match="exponent|magnitude"):
+        to_decimal("1e999999")
+    with pytest.raises(ContractError, match="length"):
+        to_decimal("9" * 65)
 
 
 def test_websocket_market_and_order_streams_offline_framing() -> None:
