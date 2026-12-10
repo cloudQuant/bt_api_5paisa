@@ -28,6 +28,7 @@ from bt_api_5paisa.errors import (
     classify_5paisa_error,
     is_5paisa_empty_cut_payload,
     is_5paisa_payload_success,
+    redact_5paisa_sensitive_data,
 )
 from bt_api_5paisa.manifest import build_manifest
 from tests.conftest import load_golden, load_golden_text
@@ -137,6 +138,40 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         assert (
             is_5paisa_payload_success(fixtures["empty_order_book"], allow_empty_cut=False) is False
         )
+
+        # BHS-02: echoed tokens, keys, PIN, TOTP, and query secrets must never leak into context
+        echoed_err = FivePaisaErrorTranslator.translate(
+            {
+                "head": {"Key": "DEMO_VK_ALPHA", "status": "1"},
+                "body": {
+                    "Status": 9,
+                    "Message": "Token Expired for RequestToken=DEMO_RT_BETA",
+                    "AccessToken": "DEMO_AT_GAMMA",
+                    "EncryKey": "DEMO_EK_DELTA",
+                    "PIN": "998877",
+                    "TOTP": "112233",
+                },
+            },
+            "5PAISA",
+        )
+        assert echoed_err is not None
+        raw_ctx_str = str(echoed_err.context)
+        for secret_val in (
+            "DEMO_VK_ALPHA",
+            "DEMO_RT_BETA",
+            "DEMO_AT_GAMMA",
+            "DEMO_EK_DELTA",
+            "998877",
+            "112233",
+        ):
+            assert secret_val not in echoed_err.message
+            assert secret_val not in raw_ctx_str
+
+        repr_redacted = redact_5paisa_sensitive_data(
+            "{'access_token': 'DEMO_TOK_1', 'pin': '554433'} ?VendorKey=VK_99&RequestToken=RT_88"
+        )
+        for secret_val in ("DEMO_TOK_1", "554433", "VK_99", "RT_88"):
+            assert secret_val not in repr_redacted
 
     def test_all_frozen_containers_against_official_golden_samples(self) -> None:
         # 1. REST MarketFeed V1 Ticker (`LastRate`, WCF `/Date(...+0530)/`)

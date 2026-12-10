@@ -42,6 +42,7 @@ __all__ = [
     "extract_5paisa_error_from_exception",
     "is_5paisa_empty_cut_payload",
     "is_5paisa_payload_success",
+    "redact_5paisa_mapping",
     "redact_5paisa_sensitive_data",
 ]
 
@@ -59,9 +60,36 @@ EMPTY_CUT_MESSAGES: frozenset[str] = frozenset(
 )
 
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
-_VALUE1_RE = re.compile(r"(?i)(Value1=)[^&\s\"']+")
-_JSON_SECRET_RE = re.compile(
-    r'(?i)("(?:AccessToken|RequestToken|RefreshToken|EncryKey|PIN|TOTP|key|Key)"\s*:\s*")([^"]+)(")'
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)((?:Value1|RequestToken|AccessToken|RefreshToken|VendorKey|EncryKey)=)[^&\s\"']+"
+)
+_QUOTED_SECRET_RE = re.compile(
+    r"(?i)([\"'](?:AccessToken|access_token|RequestToken|request_token|RefreshToken|"
+    r"refresh_token|EncryKey|encry_key|encryption_key|PIN|pin|TOTP|totp|VendorKey|"
+    r"vendor_key|api_secret|passphrase|password|key|Key)[\"']\s*:\s*[\"'])([^\"']+)([\"'])"
+)
+_SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "accesstoken",
+        "access_token",
+        "requesttoken",
+        "request_token",
+        "refreshtoken",
+        "refresh_token",
+        "encrykey",
+        "encry_key",
+        "encryption_key",
+        "pin",
+        "totp",
+        "key",
+        "vendorkey",
+        "vendor_key",
+        "api_secret",
+        "passphrase",
+        "password",
+        "authorization",
+        "value1",
+    }
 )
 
 
@@ -82,12 +110,33 @@ def redact_5paisa_sensitive_data(
     text: str,
     binding: CredentialBinding | None = None,
 ) -> str:
-    """Redact Bearer JWTs, WS `Value1=jwt|clientcode`, WCF keys, and bound secrets."""
+    """Redact Bearer JWTs, WS/OAuth query secrets, WCF keys, and Python repr secrets."""
     redacted = redact_sensitive_text(text, binding) if binding is not None else text
     redacted = _BEARER_RE.sub(r"\1***REDACTED***", redacted)
-    redacted = _VALUE1_RE.sub(r"\1***REDACTED***", redacted)
-    redacted = _JSON_SECRET_RE.sub(r"\1***REDACTED***\3", redacted)
+    redacted = _QUERY_SECRET_RE.sub(r"\1***REDACTED***", redacted)
+    redacted = _QUOTED_SECRET_RE.sub(r"\1***REDACTED***\3", redacted)
     return redacted
+
+
+def redact_5paisa_mapping(
+    value: Any,
+    binding: CredentialBinding | None = None,
+) -> Any:
+    """Recursively redact sensitive fields in raw 5paisa error payloads before attaching context."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            key_str = str(raw_key)
+            if key_str.strip().lower() in _SENSITIVE_FIELD_NAMES and raw_val not in (None, ""):
+                out[key_str] = "***REDACTED***"
+            else:
+                out[key_str] = redact_5paisa_mapping(raw_val, binding)
+        return out
+    if isinstance(value, list | tuple):
+        return [redact_5paisa_mapping(item, binding) for item in value]
+    if isinstance(value, str):
+        return redact_5paisa_sensitive_data(value, binding)
+    return value
 
 
 def _get_ci(mapping: Mapping[str, Any], *names: str) -> Any:
@@ -384,6 +433,6 @@ class FivePaisaErrorTranslator(DeclarativeErrorTranslator):
                 venue=venue,
                 message=classified.message,
                 original_error=f"{classified.code}: {classified.message}",
-                context={"raw_response": dict(raw_error)},
+                context={"raw_response": redact_5paisa_mapping(raw_error)},
             )
-        return super().translate(raw_error, venue)
+        return super().translate(redact_5paisa_mapping(raw_error), venue)
