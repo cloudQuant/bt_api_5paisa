@@ -1,0 +1,30 @@
+{
+  "head": {
+    "responseCode": "5PMFV1",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "CacheTime": 5,
+    "Data": [
+      {
+        "Chg": 18.45,
+        "ChgPcnt": 0.63,
+        "Exch": "N",
+        "ExchType": "C",
+        "High": 2965.5,
+        "LastRate": 2952.45,
+        "Low": 2928.0,
+        "PClose": 2934.0,
+        "Symbol": "RELIANCE",
+        "TickDt": "/Date(1706956047000+0530)/",
+        "Time": 34247,
+        "Token": 2885,
+        "TotalQty": 3845120
+      }
+    ],
+    "Message": "",
+    "Status": 0,
+    "TimeStamp": "/Date(1706956047000+0530)/"
+  }
+}

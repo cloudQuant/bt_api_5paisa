@@ -1,0 +1,178 @@
+{
+  "token_expired": {
+    "head": {
+      "responseCode": "5PPlaceOrdReqV1",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "Message": "Token Expired.",
+      "Status": 9
+    }
+  },
+  "rms_exchange_closed": {
+    "head": {
+      "responseCode": "5PModifyOrdReqV1",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "BrokerOrderID": 0,
+      "ClientCode": "59999999",
+      "Exch": "N",
+      "ExchOrderID": "1100000018094512",
+      "ExchType": "C",
+      "LocalOrderID": 0,
+      "Message": "Exchange is closed. Cannot Modify your order.",
+      "RMSResponseCode": -15,
+      "RemoteOrderID": "5PTAG001",
+      "ScripCode": 2885,
+      "Status": 1,
+      "Time": "/Date(1706956049000+0530)/"
+    }
+  },
+  "invalid_input": {
+    "head": {
+      "responseCode": "5PPlaceOrdReqV1",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "Message": "Invalid Input",
+      "Status": 2
+    }
+  },
+  "server_unable_ambiguous": {
+    "head": {
+      "responseCode": "5PPlaceOrdReqV1",
+      "status": "-1",
+      "statusDescription": "Server Unable to process your request"
+    },
+    "body": null
+  },
+  "historical_error": {
+    "head": {
+      "ResponseCode": "RPOpenAPI",
+      "Status": 1,
+      "Status_description": "Error While Processing"
+    },
+    "body": null
+  },
+  "empty_order_book": {
+    "head": {
+      "responseCode": "5POrdBkV3",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "Message": "No Order found for this Client.",
+      "OrderBookDetail": [],
+      "Status": 1
+    }
+  },
+  "empty_positions": {
+    "head": {
+      "responseCode": "5PNPNWV2",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "Message": "No record found",
+      "NetPositionDetail": [],
+      "Status": 1
+    }
+  },
+  "modify_order_success": {
+    "head": {
+      "responseCode": "5PModifyOrdReqV1",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "BrokerOrderID": 88703555,
+      "ClientCode": "59999999",
+      "Exch": "N",
+      "ExchOrderID": "1100000018094512",
+      "ExchType": "C",
+      "LocalOrderID": 0,
+      "Message": "Success",
+      "RMSResponseCode": 0,
+      "RemoteOrderID": "5PTAG001",
+      "ScripCode": 2885,
+      "Status": 0,
+      "Time": "/Date(1706956055000+0530)/"
+    }
+  },
+  "cancel_order_success": {
+    "head": {
+      "responseCode": "5PCancelOrdReqV1",
+      "status": "0",
+      "statusDescription": "Success"
+    },
+    "body": {
+      "BrokerOrderID": 88703555,
+      "ClientCode": "59999999",
+      "Exch": "N",
+      "ExchOrderID": "1100000018094512",
+      "ExchType": "C",
+      "LocalOrderID": 0,
+      "Message": "Success",
+      "RMSResponseCode": 0,
+      "RemoteOrderID": "5PTAG001",
+      "ScripCode": 2885,
+      "Status": 0,
+      "Time": "/Date(1706956060000+0530)/"
+    }
+  },
+  "ws_market_feed_v3": [
+    {
+      "AvgRate": 2948.1,
+      "BidQty": 120,
+      "BidRate": 2952.4,
+      "ChgPcnt": 0.63,
+      "Exch": "N",
+      "ExchType": "C",
+      "High": 2965.5,
+      "LastQty": 15,
+      "LastRate": 2952.45,
+      "Low": 2928.0,
+      "OffQty": 95,
+      "OffRate": 2952.45,
+      "OpenRate": 2935.0,
+      "PClose": 2934.0,
+      "TBidQ": 1360,
+      "TOffQ": 1225,
+      "TickDt": "/Date(1706956047000+0530)/",
+      "Time": 34247,
+      "Token": 2885,
+      "TotalQty": 3845120
+    }
+  ],
+  "ws_market_depth": {
+    "Details": [
+      {"BbBuySellFlag": 66, "NumberOfOrders": 4, "Price": 2952.4, "Quantity": 120},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 2, "Price": 2952.45, "Quantity": 95}
+    ],
+    "Exch": "N",
+    "ExchType": "C",
+    "TimeStamp": "/Date(1706956047000+0530)/",
+    "Token": 2885
+  },
+  "ws_order_trade": {
+    "AveragePrice": 2945.0,
+    "BrokerOrderId": 88703555,
+    "BuySell": "B",
+    "Exch": "N",
+    "ExchOrderID": "1100000018094512",
+    "ExchOrderTime": "/Date(1706956065000+0530)/",
+    "ExchType": "C",
+    "PendingQty": 0,
+    "Qty": 10,
+    "Rate": 2945.0,
+    "RemoteOrderID": "5PTAG001",
+    "ScripCode": 2885,
+    "ScripName": "RELIANCE",
+    "Status": "Fully Executed",
+    "TradedQty": 10
+  }
+}

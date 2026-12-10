@@ -1,0 +1,26 @@
+{
+  "head": {
+    "responseCode": "5PMDV2",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "MarketDepthData": [
+      {"BbBuySellFlag": 66, "NumberOfOrders": 4, "Price": 2952.40, "Quantity": 120},
+      {"BbBuySellFlag": 66, "NumberOfOrders": 7, "Price": 2952.35, "Quantity": 250},
+      {"BbBuySellFlag": 66, "NumberOfOrders": 3, "Price": 2952.30, "Quantity": 180},
+      {"BbBuySellFlag": 66, "NumberOfOrders": 5, "Price": 2952.25, "Quantity": 310},
+      {"BbBuySellFlag": 66, "NumberOfOrders": 9, "Price": 2952.20, "Quantity": 500},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 2, "Price": 2952.45, "Quantity": 95},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 6, "Price": 2952.50, "Quantity": 210},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 4, "Price": 2952.55, "Quantity": 160},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 8, "Price": 2952.60, "Quantity": 340},
+      {"BbBuySellFlag": 83, "NumberOfOrders": 5, "Price": 2952.65, "Quantity": 420}
+    ],
+    "Message": "Success",
+    "Status": 0,
+    "TimeStamp": "/Date(1706956047000+0530)/",
+    "TotalBuyQty": 1360,
+    "TotalSellQty": 1225
+  }
+}

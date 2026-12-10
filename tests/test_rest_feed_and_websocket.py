@@ -1,0 +1,150 @@
+"""Tests for real 5paisa REST WCF/V2 endpoints & `MarketStream`/`OrderStream` WebSocket."""
+
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+
+import httpx
+import pytest
+from bt_api_base.contracts.errors import CapabilityNotSupportedError
+from bt_api_base.contracts.models import (
+    OrderBookSnapshot,
+    OrderLifecycleStatus,
+    OrderSnapshot,
+    TickerSnapshot,
+)
+
+from bt_api_5paisa.websocket import (
+    FivePaisaMarketStream,
+    FivePaisaOrderStream,
+    build_5paisa_ws_connect_url,
+)
+from tests.conftest import load_golden, load_golden_text, make_mock_5paisa_feed
+
+
+def test_rest_feed_wcf_and_v2_historical_endpoints() -> None:
+    seen_paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_paths.append(req.url.path)
+        if "/ScripMaster/" in req.url.path:
+            return httpx.Response(200, text=load_golden_text("scrip_master.csv"))
+        assert req.headers.get("Authorization", "").startswith("Bearer ")
+        if req.url.path.endswith("/V1/MarketFeed"):
+            payload = json.loads(req.content.decode("utf-8"))
+            assert payload["head"]["key"] == "DEMO_APP_KEY"
+            assert payload["body"]["ClientCode"] == "59999999"
+            return httpx.Response(200, json=load_golden("market_feed_v1.json"))
+        if req.url.path.endswith("/V2/MarketDepth"):
+            return httpx.Response(200, json=load_golden("market_depth_v2.json"))
+        if "/V2/historical/" in req.url.path:
+            assert req.method == "GET"
+            assert "from=" in str(req.url) and "end=" in str(req.url)
+            return httpx.Response(200, json=load_golden("historical_candles_v2.json"))
+        if req.url.path.endswith("/V4/Margin"):
+            return httpx.Response(200, json=load_golden("margin_v4.json"))
+        if req.url.path.endswith("/V3/Holding"):
+            return httpx.Response(200, json=load_golden("holdings_v3.json"))
+        if req.url.path.endswith("/V3/NetPositionNetWise"):
+            return httpx.Response(200, json=load_golden("positions_v3.json"))
+        return httpx.Response(404)
+
+    feed = make_mock_5paisa_feed(handler)
+    try:
+        scrips = feed.fetch_public_scrip_master()
+        assert len(scrips) == 5
+
+        tick_rd = feed.get_tick("NSE:2885")
+        assert tick_rd.get_status() is True
+        tk = tick_rd.get_data()[0].init_data()
+        assert tk.get_last_price() == pytest.approx(2952.45)
+
+        depth_rd = feed.get_depth("N:C:2885")
+        ob = depth_rd.get_data()[0].init_data()
+        bids, asks = ob.extract_decimal_levels()
+        assert bids[0] == (Decimal("2952.4"), Decimal("120"))
+        assert asks[0] == (Decimal("2952.45"), Decimal("95"))
+
+        kline_rd = feed.get_kline("N:C:2885", "15m", count=3)
+        bars = kline_rd.get_data()
+        assert len(bars) == 3
+
+        bal_rd = feed.get_balance()
+        bal = bal_rd.get_data()[0].init_data()
+        assert bal.available_margin == pytest.approx(275499.5)
+
+        with pytest.raises(CapabilityNotSupportedError):
+            feed.cancel_all()
+    finally:
+        feed.disconnect()
+
+
+def test_websocket_market_and_order_streams_offline_framing() -> None:
+    fixtures = load_golden("errors_and_ws.json")
+    feed = make_mock_5paisa_feed(lambda _r: httpx.Response(200), redirect_server="A")
+    try:
+        ws_url = build_5paisa_ws_connect_url(feed.credential_binding)
+        assert "aopenfeed" in ws_url
+        assert "Value1=" in ws_url and "%7C59999999" in ws_url or "|59999999" in ws_url
+    finally:
+        feed.disconnect()
+
+    sent_frames: list[str] = []
+    m_stream = FivePaisaMarketStream(
+        route="5PAISA___STK",
+        client_code="59999999",
+        on_send=sent_frames.append,
+    )
+    m_stream.start()
+    assert m_stream.is_healthy is True
+
+    m_stream.subscribe(["N:C:2885", "depth:N:C:2885"])
+    assert len(sent_frames) == 2
+    sub_feed = json.loads(sent_frames[0])
+    sub_depth = json.loads(sent_frames[1])
+    assert sub_feed["Method"] == "MarketFeedV3"
+    assert sub_feed["Operation"] == "Subscribe"
+    assert sub_feed["MarketFeedData"] == [{"Exch": "N", "ExchType": "C", "ScripCode": 2885}]
+    assert sub_depth["Method"] == "MarketDepthService"
+
+    tk_evs = m_stream.handle_raw_frame(json.dumps(fixtures["ws_market_feed_v3"]))
+    assert len(tk_evs) == 1
+    assert tk_evs[0].coalesceable is True
+    assert isinstance(tk_evs[0].payload, TickerSnapshot)
+    assert tk_evs[0].payload.last_price == Decimal("2952.45")
+    assert tk_evs[0].payload.bid_price == Decimal("2952.4")
+    assert tk_evs[0].payload.ask_price == Decimal("2952.45")
+
+    ob_evs = m_stream.handle_raw_frame(json.dumps(fixtures["ws_market_depth"]))
+    assert len(ob_evs) == 1
+    assert isinstance(ob_evs[0].payload, OrderBookSnapshot)
+    assert ob_evs[0].payload.bids[0][0] == Decimal("2952.4")
+    assert ob_evs[0].payload.asks[0][0] == Decimal("2952.45")
+
+    page = m_stream.poll_events(after_sequence=0)
+    assert len(page.events) == 2
+    m_stream.stop()
+
+    # Private OrderTradeConfirmations stream must emit non-coalesceable OrderSnapshot events
+    ord_sent: list[str] = []
+    o_stream = FivePaisaOrderStream(
+        route="5PAISA___STK",
+        account_id="59999999",
+        client_code="59999999",
+        on_send=ord_sent.append,
+    )
+    o_stream.start()
+    o_stream.subscribe(["orders"])
+    assert json.loads(ord_sent[0]) == {
+        "Method": "OrderTradeConfirmations",
+        "Operation": "Subscribe",
+        "ClientCode": "59999999",
+    }
+    ord_ev = o_stream.handle_raw_frame(json.dumps(fixtures["ws_order_trade"]))
+    assert ord_ev is not None
+    assert ord_ev.coalesceable is False
+    assert isinstance(ord_ev.payload, OrderSnapshot)
+    assert ord_ev.payload.status == OrderLifecycleStatus.FILLED
+    assert ord_ev.payload.filled_quantity == Decimal("10")
+    o_stream.stop()

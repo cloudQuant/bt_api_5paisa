@@ -1,0 +1,360 @@
+"""Tests for `FivePaisaLiveRouteDriver` (11+ methods), typed ports, local paper & L2 `BtApi`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import pytest
+from bt_api_base.contracts.errors import ContractError
+from bt_api_base.contracts.models import (
+    AmendOrderRequest,
+    CancelOrderRequest,
+    OrderLifecycleStatus,
+    OrderRequest,
+    OrderSide,
+    OrderType,
+    TickerSnapshot,
+)
+from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+from bt_api_5paisa.live_route_driver import FivePaisaLiveRouteDriver
+from bt_api_5paisa.manifest import build_manifest
+from bt_api_5paisa.typed_ports import (
+    create_5paisa_account_session_port,
+    create_5paisa_identity_assurance_port,
+    create_5paisa_market_session_port,
+    create_5paisa_order_position_evidence_port,
+)
+from tests.conftest import make_mock_5paisa_feed
+
+
+@dataclass
+class _StubRouteConfig:
+    account_id: str = "59999999"
+    environment: str = "paper"
+    write_enabled: bool = True
+    options: dict[str, str] = field(default_factory=dict)
+
+
+def _driver_grant(
+    driver: FivePaisaLiveRouteDriver,
+    *,
+    intent_id: str,
+    account_id: str = "59999999",
+    client_order_id: str | None = None,
+) -> WriteAdmissionGrant:
+    native = driver.reserve_native_identity(account_id=account_id, client_order_id=client_order_id)
+    return WriteAdmissionGrant(
+        intent_id=intent_id,
+        route="5PAISA___STK",
+        session_generation=driver.current_session_generation(),
+        native_identity=native,
+    )
+
+
+def test_live_route_driver_remote_wire_11_plus_methods_and_typed_ports() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["5PAISA___STK"]
+    feed = make_mock_5paisa_feed(environment="paper")
+
+    with FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="paper", write_enabled=True),
+        feed=feed,
+    ) as driver:
+        assert driver.active_backend == "venue_mock"
+
+        # 1. get_instrument_spec (`force_refresh=True` loads ScripMaster CSV)
+        spec = driver.get_instrument_spec("N:D:43899", force_refresh=True)
+        assert spec.tick_size == Decimal("0.05")
+        assert spec.lot_size == Decimal("15")
+
+        # 2. get_ticker (`POST /VendorsAPI/Service1.svc/V1/MarketFeed`)
+        tk = driver.get_ticker("NSE:2885")
+        assert tk.symbol == "N:C:2885"
+        assert tk.last_price == Decimal("2952.45")
+
+        # 3. get_orderbook (`POST /VendorsAPI/Service1.svc/V2/MarketDepth`)
+        ob = driver.get_orderbook("N:C:2885", depth=5)
+        assert len(ob.bids) == 5
+        assert ob.bids[0][0] == Decimal("2952.4")
+        assert ob.asks[0][0] == Decimal("2952.45")
+
+        # 4. get_bars (`GET /V2/historical/...`)
+        bars = driver.get_bars("N:C:2885", "15m", limit=3)
+        assert len(bars) == 3
+        assert bars[0].open == Decimal("2920.0")
+        assert bars[-1].close == Decimal("2958.1")
+
+        # 5. fetch_balances & 6. get_account_summary (`POST /VendorsAPI/Service1.svc/V4/Margin`)
+        bals = driver.fetch_balances("59999999")
+        assert len(bals) == 1
+        assert bals[0].currency == "INR"
+        assert bals[0].available == Decimal("275499.5")
+        assert bals[0].locked == Decimal("34500.5")
+
+        summary = driver.get_account_summary("59999999")
+        assert summary.valuation_currency == "INR"
+        assert summary.available_margin == Decimal("275499.5")
+
+        # 7. fetch_positions (`V3/NetPositionNetWise`) & 8. fetch_holdings (`V3/Holding`)
+        positions = driver.fetch_positions("59999999")
+        assert len(positions) == 1
+        assert positions[0].symbol == "N:C:2885"
+        assert positions[0].quantity == Decimal("20")
+        assert positions[0].unrealized_pnl == Decimal("249.0")
+
+        holdings = driver.fetch_holdings("59999999")
+        assert len(holdings) == 1
+        assert holdings[0].symbol == "N:C:1660"
+        assert holdings[0].quantity == Decimal("50")
+
+        # 9. fetch_open_orders (`V4/OrderBook` filters active `Pending` orders)
+        open_orders = driver.fetch_open_orders("59999999")
+        assert len(open_orders) == 1
+        assert open_orders[0].order_id == "1100000018094512"
+        assert open_orders[0].status == OrderLifecycleStatus.OPEN
+
+        # 10. fetch_fills (`V1/TradeBook` + monotonic cursor pagination)
+        fills, cur = driver.fetch_fills("59999999")
+        assert len(fills) == 1
+        assert fills[0].fill_id == "50009871"
+        assert fills[0].price == Decimal("442.25")
+        fills_after, _ = driver.fetch_fills("59999999", cursor=cur)
+        assert fills_after == ()
+
+        # 11. get_order (`V3/OrderStatus` & `V4/OrderBook`)
+        ord_detail = driver.get_order("59999999", "N:C:2885", client_order_id="5PTAG001")
+        assert ord_detail is not None
+        assert ord_detail.order_id == "1100000018094512"
+
+        ord_by_eoid = driver.get_order("59999999", "N:C:1660", order_id="1100000018094599")
+        assert ord_by_eoid is not None
+        assert ord_by_eoid.status == OrderLifecycleStatus.FILLED
+
+        # 12. subscribe_symbols_batch, export_hot_state, raw_target
+        assert driver.subscribe_symbols_batch(["NSE:2885", "N:C:1660"]) == (
+            "N:C:2885",
+            "N:C:1660",
+        )
+        hot = driver.export_hot_state()
+        assert hot["execution_backend"] == "venue_mock"
+        assert driver.raw_target() is feed
+
+        # Verify typed ports against mock feed before close
+        acct_port = create_5paisa_account_session_port(feed)
+        assert acct_port.verify_once() is True
+        assert acct_port.is_ready() is True
+
+        mkt_port = create_5paisa_market_session_port(feed)
+        assert mkt_port.is_market_ready() is True
+
+        id_port = create_5paisa_identity_assurance_port(
+            feed, account_id="59999999", expected_client_code="59999999"
+        )
+        assert id_port.verify_account_identity("59999999", "paper") is True
+        assert id_port.verify_account_identity("59999999", "uat") is False
+
+        ev_port = create_5paisa_order_position_evidence_port(feed, account_id="59999999")
+        assert ev_port.has_authoritative_cut("59999999") is True
+
+
+def test_production_write_guard_and_isolated_local_paper_resting_orders() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["5PAISA___STK"]
+
+    # Live production writes without `allow_production_write='true'` MUST fail closed
+    with pytest.raises(ContractError, match="allow_production_write"):
+        FivePaisaLiveRouteDriver(
+            manifest=manifest,
+            descriptor=desc,
+            route_config=_StubRouteConfig(environment="live", write_enabled=True),
+        )
+
+    # Local paper ledger marks snapshots `simulated=True`; resting orders stay OPEN until crossed
+    with FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "100000"},
+        ),
+    ) as paper_drv:
+        assert paper_drv.active_backend == "local_paper"
+        bal0 = paper_drv.fetch_balances("59999999")[0]
+        assert bal0.venue_extensions["simulated"] is True
+        assert bal0.available == Decimal("100000")
+
+        paper_drv.seed_ticker(
+            TickerSnapshot(
+                route="5PAISA___STK",
+                symbol="N:C:1660",
+                last_price=Decimal("445.00"),
+                bid_price=Decimal("444.95"),
+                ask_price=Decimal("445.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # Resting BUY LIMIT at 440.00 (< 445.05 ask) MUST stay OPEN, NOT auto-filled!
+        out1 = paper_drv.send_single_write(
+            _driver_grant(paper_drv, intent_id="p-int-1", client_order_id="P-001"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("440.00"),
+                client_order_id="P-001",
+            ),
+        )
+        assert out1.status == WriteStatus.SENT
+        assert out1.order is not None
+        assert out1.order.status == OrderLifecycleStatus.OPEN
+        assert out1.order.venue_extensions["simulated"] is True
+        assert len(paper_drv.fetch_open_orders("59999999")) == 1
+
+        # Amend to 442.00
+        out2 = paper_drv.send_single_write(
+            _driver_grant(paper_drv, intent_id="p-int-2"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:1660",
+                client_order_id="P-001",
+                new_price=Decimal("442.00"),
+            ),
+        )
+        assert out2.status == WriteStatus.SENT
+        assert out2.order is not None
+        assert out2.order.price == Decimal("442.00")
+
+        # Seed crossing ticker (ask drops to 441.50 <= 442.00) -> fills resting order!
+        paper_drv.seed_ticker(
+            TickerSnapshot(
+                route="5PAISA___STK",
+                symbol="N:C:1660",
+                last_price=Decimal("441.50"),
+                bid_price=Decimal("441.45"),
+                ask_price=Decimal("441.50"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        assert paper_drv.fetch_open_orders("59999999") == ()
+        pos = paper_drv.fetch_positions("59999999")
+        assert len(pos) == 1
+        assert pos[0].quantity == Decimal("10")
+        assert pos[0].avg_entry_price == Decimal("441.50")
+
+        # Place & cancel another order
+        paper_drv.send_single_write(
+            _driver_grant(paper_drv, intent_id="p-int-3", client_order_id="P-002"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:1660",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("420.00"),
+                client_order_id="P-002",
+            ),
+        )
+        out_c = paper_drv.send_single_write(
+            _driver_grant(paper_drv, intent_id="p-int-4"),
+            "cancel_order",
+            CancelOrderRequest(
+                symbol="N:C:1660",
+                client_order_id="P-002",
+            ),
+        )
+        assert out_c.status == WriteStatus.SENT
+        assert out_c.order is not None
+        assert out_c.order.status == OrderLifecycleStatus.CANCELED
+
+
+def test_l2_bt_api_discovery_and_execution_integration() -> None:
+    bt_api_py = pytest.importorskip("bt_api_py")
+    from bt_api_py.config import BtApiConfig, RouteConfig
+    from bt_api_py.discovery import PluginCatalog
+
+    manifest = build_manifest()
+    catalog = PluginCatalog([manifest])
+    assert catalog.get_manifest("5PAISA") == manifest
+    assert "5PAISA___STK" in catalog.list_routes()
+
+    feed = make_mock_5paisa_feed(environment="paper")
+    rc = RouteConfig(
+        route="5PAISA___STK",
+        account_id="59999999",
+        environment="paper",
+        driver_mode="live",
+        write_enabled=True,
+    )
+    cfg = BtApiConfig(write_enabled=True, routes=(rc,))
+    drv = FivePaisaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["5PAISA___STK"],
+        route_config=rc,
+        feed=feed,
+    )
+    with bt_api_py.BtApi(cfg, catalog=catalog, drivers={"5PAISA___STK": drv}) as api:
+        caps = api.capabilities("5PAISA___STK")
+        assert caps.supports("place_order") is True
+        assert caps.supports("amend_order") is True
+        assert caps.supports("kline_history") is True
+        assert caps.supports("market_stream") is True
+        assert caps.supports("cancel_all") is False
+
+        tk = api.get_ticker("5PAISA___STK", "N:C:2885")
+        assert tk.last_price == Decimal("2952.45")
+
+        bars = api.get_bars("5PAISA___STK", "N:C:2885", "15m", limit=3)
+        assert len(bars) == 3
+
+        bals = api.list_balances("5PAISA___STK").unwrap_verified()
+        assert bals[0].available == Decimal("275499.5")
+
+        placed = api.place_order(
+            "5PAISA___STK",
+            OrderRequest(
+                symbol="N:C:2885",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("2945.00"),
+                client_order_id="5PTAG001",
+            ),
+        )
+        assert placed.status == WriteStatus.SENT
+        assert placed.order is not None
+        assert placed.order.status == OrderLifecycleStatus.SUBMITTED
+
+        amended = api.amend_order(
+            "5PAISA___STK",
+            AmendOrderRequest(
+                symbol="N:C:2885",
+                order_id=placed.order.order_id,
+                new_price=Decimal("2946.05"),
+            ),
+        )
+        assert amended.status == WriteStatus.SENT
+        assert amended.order is not None
+        assert amended.order.price == Decimal("2946.05")
+
+        canceled = api.cancel_order(
+            "5PAISA___STK",
+            CancelOrderRequest(
+                symbol="N:C:2885",
+                order_id=placed.order.order_id,
+            ),
+        )
+        assert canceled.status == WriteStatus.SENT
+        assert canceled.order is not None
+        assert canceled.order.status == OrderLifecycleStatus.CANCELED

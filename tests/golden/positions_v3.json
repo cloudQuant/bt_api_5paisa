@@ -1,0 +1,35 @@
+{
+  "head": {
+    "responseCode": "5PNPNWV2",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "Message": "",
+    "NetPositionDetail": [
+      {
+        "BODPositionPrice": 0.0,
+        "BodQty": 0,
+        "BookedPL": 125.0,
+        "BuyAvgRate": 2940.0,
+        "BuyQty": 25,
+        "BuyValue": 73500.0,
+        "Exch": "N",
+        "ExchType": "C",
+        "LTP": 2952.45,
+        "MTOM": 249.0,
+        "MtfFlag": "N",
+        "Multiplier": 1,
+        "NetQty": 20,
+        "OrderFor": "I",
+        "PreviousClose": 2934.0,
+        "ScripCode": 2885,
+        "ScripName": "RELIANCE",
+        "SellAvgRate": 2965.0,
+        "SellQty": 5,
+        "SellValue": 14825.0
+      }
+    ],
+    "Status": 0
+  }
+}

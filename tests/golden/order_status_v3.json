@@ -1,0 +1,27 @@
+{
+  "head": {
+    "responseCode": "5POrdStatusV3",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "Message": "Success",
+    "OrdStatusResLst": [
+      {
+        "AveragePrice": 0.0,
+        "Exch": "N",
+        "ExchOrderID": "1100000018094512",
+        "ExchOrderTime": "/Date(1706956048000+0530)/",
+        "ExchType": "C",
+        "OrderQty": 10,
+        "OrderRate": 2945.0,
+        "PendingQty": 10,
+        "ScripCode": 2885,
+        "Status": "Pending",
+        "Symbol": "RELIANCE",
+        "TradedQty": 0
+      }
+    ],
+    "Status": 0
+  }
+}

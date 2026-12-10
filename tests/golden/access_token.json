@@ -1,0 +1,25 @@
+{
+  "head": {
+    "ResponseCode": "5PGetAccessToken",
+    "Status": 0,
+    "StatusDescription": "Success"
+  },
+  "body": {
+    "AccessToken": "SCRUBBED_ACCESS_TOKEN_DEMO_ONLY",
+    "AllowBseCash": "Y",
+    "AllowBseDeriv": "Y",
+    "AllowMCXComm": "Y",
+    "AllowNSECurrency": "Y",
+    "AllowNseCash": "Y",
+    "AllowNseDeriv": "Y",
+    "ClientCode": "59999999",
+    "ClientName": "DEMO CLIENT",
+    "IsPLM": 0,
+    "IsTrialAccount": false,
+    "Message": "Success",
+    "OTPCredentialID": "00000000-0000-0000-0000-000000000000",
+    "POAStatus": "Y",
+    "RefreshToken": "SCRUBBED_REFRESH_TOKEN_DEMO_ONLY",
+    "Status": 0
+  }
+}

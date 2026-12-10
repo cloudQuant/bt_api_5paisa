@@ -1,0 +1,31 @@
+{
+  "head": {
+    "responseCode": "5PMarginV4",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "ClientCode": "59999999",
+    "EquityMargin": [
+      {
+        "ALB": 250000.0,
+        "AdhocMargin": 0.0,
+        "CollateralValueAfterHairCut": 50000.0,
+        "DPFreeStockValue": 62500.0,
+        "FundsPayln": 10000.0,
+        "FundsWithdrawal": 0.0,
+        "Ledgerbalance": 250000.0,
+        "MarginBlockedForPendingOrders": 12500.0,
+        "MarginUtilized": 34500.5,
+        "NetAvailableMargin": 275499.5,
+        "OptionsPremium": 0.0,
+        "TodaysLoss": 0.0,
+        "TotalCollateralValue": 62500.0
+      }
+    ],
+    "MFMargin": [],
+    "Message": "Success",
+    "Status": 0,
+    "TimeStamp": "/Date(1706956047000+0530)/"
+  }
+}

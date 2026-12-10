@@ -1,0 +1,31 @@
+{
+  "head": {
+    "responseCode": "5PTrdBkV1",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "Message": "Success",
+    "Status": 0,
+    "TradeBookDetail": [
+      {
+        "BuySell": "S",
+        "DelvIntra": "I",
+        "Exch": "N",
+        "ExchOrderID": "1100000018094599",
+        "ExchType": "C",
+        "ExchangeTradeID": "50009871",
+        "ExchangeTradeTime": "/Date(1706956051000+0530)/",
+        "Multiplier": 1,
+        "OrgQty": 5,
+        "PendingQty": 0,
+        "Qty": 5,
+        "Rate": 442.25,
+        "RemoteOrderID": "5PTAG002",
+        "ScripCode": 1660,
+        "ScripName": "ITC",
+        "TradeType": "P"
+      }
+    ]
+  }
+}

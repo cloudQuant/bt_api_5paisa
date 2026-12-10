@@ -1,0 +1,21 @@
+{
+  "head": {
+    "responseCode": "5PPlaceOrdReqV1",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "BrokerOrderID": 88703555,
+    "ClientCode": "59999999",
+    "Exch": "N",
+    "ExchOrderID": "0",
+    "ExchType": "C",
+    "LocalOrderID": 0,
+    "Message": "Success",
+    "RMSResponseCode": 0,
+    "RemoteOrderID": "5PTAG001",
+    "ScripCode": 2885,
+    "Status": 0,
+    "Time": "/Date(1706956047000+0530)/"
+  }
+}

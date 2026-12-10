@@ -1,0 +1,29 @@
+{
+  "head": {
+    "responseCode": "5PHoldingV3",
+    "status": "0",
+    "statusDescription": "Success"
+  },
+  "body": {
+    "CacheTime": 60,
+    "Data": [
+      {
+        "AvgRate": 425.5,
+        "BseCode": 500875,
+        "CurrentPrice": 442.25,
+        "DPQty": 50,
+        "Exch": "N",
+        "ExchType": "C",
+        "FullName": "ITC LTD",
+        "NseCode": 1660,
+        "POASigned": "Y",
+        "PoolQty": 0,
+        "Quantity": 50,
+        "ScripMultiplier": 1,
+        "Symbol": "ITC"
+      }
+    ],
+    "Message": "Success",
+    "Status": 0
+  }
+}
