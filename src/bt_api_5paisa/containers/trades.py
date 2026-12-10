@@ -33,17 +33,19 @@ def extract_5paisa_trade_row(
     target_fill_id: str | None = None,
 ) -> Mapping[str, Any]:
     rows: list[Mapping[str, Any]] = []
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         body = extract_body_mapping(raw)
+        found_seq = False
         for key in ("TradeBookDetail", "Data", "data"):
             val = body.get(key)
-            if isinstance(val, list):
+            if isinstance(val, list | tuple):
                 rows = [r for r in val if isinstance(r, Mapping)]
+                found_seq = True
                 break
-        if not rows:
-            return body
+        if not found_seq and isinstance(body, Mapping):
+            rows = [body]
 
     if not rows:
         return {}

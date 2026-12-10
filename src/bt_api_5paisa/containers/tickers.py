@@ -53,17 +53,17 @@ def extract_5paisa_quote_row(
             want_code = None
 
     rows: list[Mapping[str, Any]] = []
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         body = extract_body_mapping(raw)
         data = body.get("Data") if body.get("Data") is not None else body.get("data")
-        if isinstance(data, list):
+        if isinstance(data, list | tuple):
             rows = [r for r in data if isinstance(r, Mapping)]
         elif isinstance(data, Mapping):
-            return data
-        else:
-            return body
+            rows = [data]
+        elif isinstance(body, Mapping):
+            rows = [body]
 
     if not rows:
         return {}
@@ -78,6 +78,7 @@ def extract_5paisa_quote_row(
                 and (not want_type or not r_type or r_type == want_type)
             ):
                 return r
+        return {}
     return rows[0]
 
 
@@ -192,7 +193,7 @@ class FivePaisaTickerData(TickerData):
         # Fallback: extract top-of-book BBO from embedded `MarketDepthData` (`66`=Bid, `83`=Ask)
         body = extract_body_mapping(self.ticker_data)
         depth_rows = row.get("MarketDepthData") or body.get("MarketDepthData")
-        if (bid_px is None or ask_px is None) and isinstance(depth_rows, list):
+        if (bid_px is None or ask_px is None) and isinstance(depth_rows, list | tuple):
             bids: list[tuple[Decimal, Decimal]] = []
             asks: list[tuple[Decimal, Decimal]] = []
             for d in depth_rows:

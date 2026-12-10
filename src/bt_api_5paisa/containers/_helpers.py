@@ -107,7 +107,7 @@ def extract_margin_v4_metrics(raw: Any) -> dict[str, Decimal]:
     body = extract_body_mapping(raw)
     eq_row: Mapping[str, Any] = {}
     eq_list = body.get("EquityMargin")
-    if isinstance(eq_list, list) and eq_list and isinstance(eq_list[0], Mapping):
+    if isinstance(eq_list, list | tuple) and eq_list and isinstance(eq_list[0], Mapping):
         eq_row = eq_list[0]
     elif isinstance(body, Mapping):
         eq_row = body

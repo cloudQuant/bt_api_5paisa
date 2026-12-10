@@ -110,16 +110,26 @@ def extract_5paisa_order_row(
 ) -> Mapping[str, Any]:
     """Extract a single order dict from `PlaceOrderRequest`, `OrderBook`, or WS."""
     rows: list[Mapping[str, Any]] = []
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         body = extract_body_mapping(raw)
+        found_seq = False
         for list_key in ("OrderBookDetail", "OrdStatusResLst", "Data", "data"):
             val = body.get(list_key)
-            if isinstance(val, list):
+            if isinstance(val, list | tuple):
                 rows = [r for r in val if isinstance(r, Mapping)]
+                found_seq = True
                 break
-        if not rows:
+        if not found_seq:
+            if target_order_id and "OrderStatus" in body:
+                want_single = target_order_id.strip()
+                s_eoid = _clean_order_id(body.get("ExchOrderID"))
+                s_boid = _clean_order_id(body.get("BrokerOrderId", body.get("BrokerOrderID")))
+                s_roid = _clean_order_id(body.get("RemoteOrderID"))
+                present_ids = {i for i in (s_eoid, s_boid, s_roid) if i is not None}
+                if present_ids and want_single not in present_ids:
+                    return {}
             return body
 
     if not rows:

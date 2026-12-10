@@ -183,6 +183,14 @@ class TestFivePaisaVenueContract(BaseVenueContractSuite):
         assert tk_data["high_24h"] == pytest.approx(2965.5)
         assert tk_data["low_24h"] == pytest.approx(2928.0)
         assert tk_data["vol_24h"] == pytest.approx(3845120.0)
+        # BHS-07: after freeze() converts lists to tuples, extract_decimals_inr() still works!
+        assert str(ticker.extract_decimals_inr()["last_price"]) == "2952.45"
+        # BHS-07: mismatched target_symbol must NOT fall back to rows[0] (cross-symbol price leak)
+        wrong_sym_tk = FivePaisaTickerData(
+            load_golden_text("market_feed_v1.json"), "N:C:999999", "STK", False
+        ).init_data()
+        assert wrong_sym_tk.get_last_price() is None
+        assert wrong_sym_tk.extract_decimals_inr()["last_price"] is None
 
         # 2. Level-5 MarketDepth V2 (`BbBuySellFlag` `66`=Bid descending, `83`=Ask ascending)
         book = FivePaisaOrderBookData(

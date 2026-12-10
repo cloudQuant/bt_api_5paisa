@@ -37,12 +37,12 @@ def extract_5paisa_candle_rows(raw: Any) -> tuple[Sequence[Any], ...]:
         data = raw.get("data")
         if isinstance(data, Mapping):
             candles = data.get("candles")
-            if isinstance(candles, list):
+            if isinstance(candles, list | tuple):
                 return tuple(r for r in candles if isinstance(r, list | tuple) and len(r) >= 6)
-        if isinstance(data, list):
+        if isinstance(data, list | tuple):
             return tuple(r for r in data if isinstance(r, list | tuple) and len(r) >= 6)
         candles_top = raw.get("candles")
-        if isinstance(candles_top, list):
+        if isinstance(candles_top, list | tuple):
             return tuple(r for r in candles_top if isinstance(r, list | tuple) and len(r) >= 6)
         return ()
     if isinstance(raw, list | tuple):

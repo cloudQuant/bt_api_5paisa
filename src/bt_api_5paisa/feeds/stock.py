@@ -73,7 +73,7 @@ def _extract_body_list(raw: Any, *keys: str) -> list[Mapping[str, Any]]:
     body = extract_body_mapping(raw)
     for k in keys:
         val = body.get(k)
-        if isinstance(val, list):
+        if isinstance(val, list | tuple):
             return [r for r in val if isinstance(r, Mapping)]
     return []
 
