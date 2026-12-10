@@ -187,3 +187,76 @@ def test_single_attempt_execution_unknown_on_timeout_5xx_and_wcf_minus_one() -> 
         assert out_rej.error_code == "5P_RMS_-15"
     finally:
         feed_rej.disconnect()
+
+
+def test_amend_rejects_negative_or_zero_limit_price_and_preserves_stop_loss() -> None:
+    """BHS-03: negative/zero new_price must NEVER coerce into Price=0 market order, and
+    partial STOP_LIMIT amends must preserve StopLossPrice and DisQty."""
+    fixtures = load_golden("errors_and_ws.json")
+    specs = build_default_5paisa_specs()
+    modify_bodies: list[dict[str, object]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content.decode("utf-8"))
+        if req.url.path.endswith("/V1/PlaceOrderRequest"):
+            return httpx.Response(200, json=load_golden("place_order_v1.json"))
+        if req.url.path.endswith("/V3/OrderStatus"):
+            return httpx.Response(200, json=load_golden("order_status_v3.json"))
+        if req.url.path.endswith("/V1/ModifyOrderRequest"):
+            modify_bodies.append(payload["body"])
+            return httpx.Response(200, json=fixtures["modify_order_success"])
+        return httpx.Response(404)
+
+    feed = make_mock_5paisa_feed(handler)
+    writer = FivePaisaDirectWriteProvider(feed, route="5PAISA___STK", spec_resolver=specs.get)
+    try:
+        out_sl = writer.send_single_write(
+            make_write_grant(intent_id="i-sl-place", client_order_id="5PTAG001"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:2885",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("2950.00"),
+                stop_price=Decimal("2945.00"),
+                client_order_id="5PTAG001",
+                venue_extensions={"disclosed_quantity": 2},
+            ),
+        )
+        assert out_sl.status == WriteStatus.SENT
+        assert out_sl.order is not None
+        assert out_sl.order.venue_extensions["stop_loss_price"] == "2945.00"
+        assert out_sl.order.venue_extensions["disclosed_quantity"] == 2
+
+        for bad_px in (Decimal("-2945.00"), Decimal("0")):
+            bad_out = writer.send_single_write(
+                make_write_grant(intent_id=f"i-bad-{bad_px}", client_order_id="5PTAG001"),
+                "amend_order",
+                AmendOrderRequest(
+                    symbol="N:C:2885",
+                    order_id="88703555",
+                    new_price=bad_px,
+                ),
+            )
+            assert bad_out.status == WriteStatus.DEFINITE_REJECT
+            assert bad_out.error_code == "5P_INVALID_PRICE"
+        assert len(modify_bodies) == 0
+
+        ok_out = writer.send_single_write(
+            make_write_grant(intent_id="i-sl-amend", client_order_id="5PTAG001"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:2885",
+                order_id="88703555",
+                new_price=Decimal("2951.00"),
+            ),
+        )
+        assert ok_out.status == WriteStatus.SENT
+        assert len(modify_bodies) == 1
+        assert modify_bodies[0]["Price"] == pytest.approx(2951.0)
+        assert modify_bodies[0]["StopLossPrice"] == pytest.approx(2945.0)
+        assert modify_bodies[0]["DisQty"] == 2
+    finally:
+        feed.disconnect()

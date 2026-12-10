@@ -183,6 +183,8 @@ def project_5paisa_order_snapshot(
     fallback_qty: Decimal | None = None,
     fallback_quantity_unit: QuantityUnit = "shares",
     fallback_price: Decimal | None = None,
+    fallback_stop_loss_price: Decimal | None = None,
+    fallback_disclosed_qty: int | None = None,
     fallback_filled_qty: Decimal | None = None,
     fallback_avg_fill_price: Decimal | None = None,
     position_effect: PositionEffect = PositionEffect.AUTO,
@@ -295,6 +297,22 @@ def project_5paisa_order_snapshot(
         extensions["delv_intra"] = str(row["DelvIntra"]).strip().upper()
     if row.get("Reason") or row.get("Message"):
         extensions["status_text"] = str(row.get("Reason") or row.get("Message")).strip()
+    row_sl = to_decimal(row.get("SLTriggerRate", row.get("StopLossPrice", 0)), "0")
+    eff_sl = (
+        row_sl
+        if row_sl > Decimal("0")
+        else (fallback_stop_loss_price if fallback_stop_loss_price is not None else Decimal("0"))
+    )
+    if eff_sl > Decimal("0"):
+        extensions["stop_loss_price"] = str(eff_sl)
+    row_dis = int(to_decimal(row.get("DisQty", 0), "0"))
+    eff_dis = (
+        row_dis
+        if row_dis > 0
+        else (fallback_disclosed_qty if fallback_disclosed_qty is not None else 0)
+    )
+    if eff_dis > 0:
+        extensions["disclosed_quantity"] = eff_dis
 
     return OrderSnapshot(
         route=route,
@@ -833,14 +851,22 @@ class FivePaisaDirectWriteProvider:
         stop_price: Decimal | None,
         spec: InstrumentSpec | None,
     ) -> tuple[str, str] | None:
+        if price is not None and price < Decimal("0"):
+            return ("5P_INVALID_PRICE", f"Order price must be >= 0, got {price}")
+        if stop_price is not None and stop_price < Decimal("0"):
+            return ("5P_INVALID_STOP_PRICE", f"StopLossPrice must be >= 0, got {stop_price}")
         if spec is None or spec.tick_size <= Decimal("0"):
             return None
-        if price is not None and (price % spec.tick_size) != Decimal("0"):
+        if price is not None and price > Decimal("0") and (price % spec.tick_size) != Decimal("0"):
             return (
                 "5P_INVALID_PRICE_TICK",
                 f"Order price {price} is not aligned to tick_size {spec.tick_size}",
             )
-        if stop_price is not None and (stop_price % spec.tick_size) != Decimal("0"):
+        if (
+            stop_price is not None
+            and stop_price > Decimal("0")
+            and (stop_price % spec.tick_size) != Decimal("0")
+        ):
             return (
                 "5P_INVALID_STOP_TICK",
                 f"StopLossPrice {stop_price} is not aligned to tick_size {spec.tick_size}",
@@ -881,7 +907,13 @@ class FivePaisaDirectWriteProvider:
         except ContractError as exc:
             return self._reject(grant, native_id, "5P_INVALID_QUANTITY_OR_TAG", exc)
 
-        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
+        raw_ext_sl = (
+            to_decimal(ext["stop_loss_price"], default=None)
+            if ext.get("stop_loss_price") is not None
+            else None
+        )
+        cand_sl = request.stop_price if request.stop_price is not None else raw_ext_sl
+        px_err = self._validate_price_against_spec(request.price, cand_sl, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
@@ -893,7 +925,7 @@ class FivePaisaDirectWriteProvider:
                     "5P_MISSING_LIMIT_PRICE",
                     "STOP_LIMIT order requires price > 0",
                 )
-            sl_px = request.stop_price or to_decimal(ext.get("stop_loss_price"), "0")
+            sl_px = cand_sl if cand_sl is not None else Decimal("0")
             if sl_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -903,7 +935,7 @@ class FivePaisaDirectWriteProvider:
                 )
             wire_px = request.price
         elif request.order_type == OrderType.STOP_MARKET:
-            sl_px = request.stop_price or to_decimal(ext.get("stop_loss_price"), "0")
+            sl_px = cand_sl if cand_sl is not None else Decimal("0")
             if sl_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -992,6 +1024,7 @@ class FivePaisaDirectWriteProvider:
             )
 
         # CRITICAL: Order status at PlaceOrderRequest ack is SUBMITTED, NEVER fake FILLED!
+        dis_placed = int(ext.get("disclosed_quantity", 0))
         snap = project_5paisa_order_snapshot(
             payload,
             route=self.route,
@@ -1008,6 +1041,8 @@ class FivePaisaDirectWriteProvider:
             ),
             fallback_quantity_unit=request.quantity_unit,
             fallback_price=request.price,
+            fallback_stop_loss_price=sl_px if sl_px > Decimal("0") else None,
+            fallback_disclosed_qty=dis_placed if dis_placed > 0 else None,
             fallback_filled_qty=Decimal("0"),
             position_effect=request.position_effect,
             force_status=OrderLifecycleStatus.SUBMITTED,
@@ -1060,6 +1095,21 @@ class FivePaisaDirectWriteProvider:
                 "5paisa ModifyOrderRequest requires a confirmed non-zero ExchOrderID",
             )
 
+        if request.new_price is not None and request.new_price <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "5P_INVALID_PRICE",
+                f"Amended limit price must be > 0, got {request.new_price}",
+            )
+
+        eff_otype = (
+            prior.order_type
+            if prior is not None
+            else (
+                _detect_order_type(remote_row, OrderType.LIMIT) if remote_row else OrderType.LIMIT
+            )
+        )
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         eff_price = (
             request.new_price
@@ -1070,6 +1120,16 @@ class FivePaisaDirectWriteProvider:
                 else to_decimal(remote_row.get("Rate", remote_row.get("OrderRate", 0)), "0")
             )
         )
+        if eff_otype in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+            eff_price is None or eff_price <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "5P_MISSING_LIMIT_PRICE",
+                f"{eff_otype.value} amend requires a positive limit price",
+            )
+
         eff_qty = (
             request.new_quantity
             if request.new_quantity is not None
@@ -1107,17 +1167,44 @@ class FivePaisaDirectWriteProvider:
                 )
             shares_int = int(eff_qty)
 
-        px_err = self._validate_price_against_spec(eff_price, None, spec)
+        ext = request.venue_extensions
+        if ext.get("new_stop_loss_price") is not None:
+            try:
+                sl_px = to_decimal(ext["new_stop_loss_price"], default=None)
+            except ContractError as exc:
+                return self._reject(grant, native_id, "5P_INVALID_STOP_PRICE", exc)
+        elif prior is not None and prior.venue_extensions.get("stop_loss_price"):
+            sl_px = to_decimal(prior.venue_extensions.get("stop_loss_price"), "0")
+        else:
+            sl_px = to_decimal(
+                remote_row.get("SLTriggerRate", remote_row.get("StopLossPrice", 0)), "0"
+            )
+
+        if eff_otype in {OrderType.STOP_LIMIT, OrderType.STOP_MARKET} and sl_px <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "5P_MISSING_STOP_PRICE",
+                f"{eff_otype.value} amend requires a positive stop_loss_price",
+            )
+
+        px_err = self._validate_price_against_spec(eff_price, sl_px, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
-        ext = request.venue_extensions
-        sl_px = (
-            to_decimal(ext["new_stop_loss_price"], "0")
-            if ext.get("new_stop_loss_price") is not None
-            else Decimal("0")
-        )
-        dis_qty = int(ext.get("new_disclosed_quantity", 0))
+        if ext.get("new_disclosed_quantity") is not None:
+            dis_qty = int(ext["new_disclosed_quantity"])
+            if dis_qty < 0 or dis_qty > shares_int:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_INVALID_DISCLOSED_QTY",
+                    f"DisQty ({dis_qty}) must be between 0 and Qty ({shares_int})",
+                )
+        elif prior is not None and prior.venue_extensions.get("disclosed_quantity"):
+            dis_qty = min(shares_int, int(prior.venue_extensions["disclosed_quantity"]))
+        else:
+            dis_qty = min(shares_int, max(0, int(to_decimal(remote_row.get("DisQty", 0), "0"))))
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1184,10 +1271,12 @@ class FivePaisaDirectWriteProvider:
             client_order_id=coid_out,
             strategy_id=strat_out,
             fallback_side=prior.side if prior is not None else OrderSide.BUY,
-            fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
+            fallback_order_type=eff_otype,
             fallback_qty=eff_qty,
             fallback_quantity_unit=q_unit,
             fallback_price=eff_price,
+            fallback_stop_loss_price=sl_px if sl_px > Decimal("0") else None,
+            fallback_disclosed_qty=dis_qty if dis_qty > 0 else None,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,

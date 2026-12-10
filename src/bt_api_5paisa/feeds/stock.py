@@ -460,9 +460,11 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
         qty_int = int(quantity)
         if qty_int <= 0:
             raise ContractError(f"[5PAISA] Qty must be a positive integer, got {quantity!r}")
-        dis_int = max(0, int(disclosed_quantity))
-        if dis_int > qty_int:
-            raise ContractError(f"[5PAISA] DisQty ({dis_int}) cannot exceed Qty ({qty_int})")
+        dis_int = int(disclosed_quantity)
+        if dis_int < 0 or dis_int > qty_int:
+            raise ContractError(
+                f"[5PAISA] DisQty ({dis_int}) must be between 0 and Qty ({qty_int})"
+            )
 
         norm_validity = str(order_validity or "0").strip().upper()
         if norm_validity in {"DAY", "0"}:
@@ -486,8 +488,12 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
                 f"[5PAISA] RemoteOrderID exceeds {FIVEPAISA_MAX_REMOTE_ORDER_ID_LEN} chars"
             )
 
-        px_dec = to_decimal(price, "0")
-        sl_dec = to_decimal(stop_loss_price, "0")
+        px_dec = to_decimal(price, default=None)
+        sl_dec = to_decimal(stop_loss_price, default=None)
+        if px_dec < Decimal("0"):
+            raise ContractError(f"[5PAISA] Price must be >= 0, got {price!r}")
+        if sl_dec < Decimal("0"):
+            raise ContractError(f"[5PAISA] StopLossPrice must be >= 0, got {stop_loss_price!r}")
         body: dict[str, Any] = {
             "OrderType": wire_side,
             "Exchange": parsed.exch,
@@ -586,14 +592,25 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
         qty_int = int(quantity)
         if qty_int <= 0:
             raise ContractError(f"[5PAISA] Modified Qty must be > 0, got {quantity!r}")
-        px_dec = to_decimal(price, "0")
-        sl_dec = to_decimal(stop_loss_price, "0")
+        dis_int = int(disclosed_quantity)
+        if dis_int < 0 or dis_int > qty_int:
+            raise ContractError(
+                f"[5PAISA] Modified DisQty ({dis_int}) must be between 0 and Qty ({qty_int})"
+            )
+        px_dec = to_decimal(price, default=None)
+        sl_dec = to_decimal(stop_loss_price, default=None)
+        if px_dec < Decimal("0"):
+            raise ContractError(f"[5PAISA] Modified Price must be >= 0, got {price!r}")
+        if sl_dec < Decimal("0"):
+            raise ContractError(
+                f"[5PAISA] Modified StopLossPrice must be >= 0, got {stop_loss_price!r}"
+            )
         body = {
             "ExchOrderID": eoid,
             "Qty": qty_int,
             "Price": float(px_dec) if px_dec > Decimal("0") else 0,
             "StopLossPrice": float(sl_dec) if sl_dec > Decimal("0") else 0,
-            "DisQty": max(0, int(disclosed_quantity)),
+            "DisQty": dis_int,
         }
         return self.request(
             "modify_order",
