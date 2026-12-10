@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from decimal import Decimal
 
@@ -313,3 +314,148 @@ def test_order_rate_limiter_isolated_from_50_rpm_and_wcf_xhtml_classified() -> N
         assert out_xhtml.error_code == "5P_WCF_REQUEST_ERROR"
     finally:
         feed_xhtml.disconnect()
+
+
+def test_ocr04_disclosed_qty_strict_bools_duplicate_coid_and_mutation_guards() -> None:
+    """OCR-04: Preserve V4/OrderBook DisClosedQty on amend, parse_strict_bool on is_intraday,
+    reject duplicate active client_order_id, cross-symbol amend, terminal amend/cancel,
+    quantity below filled TradedQty, and price amend on MARKET/STOP_MARKET orders."""
+    fixtures = load_golden("errors_and_ws.json")
+    ob_golden = copy.deepcopy(load_golden("order_book_v4.json"))
+    # Set DisClosedQty=3 and TradedQty=4 on pending RELIANCE row (88703555 / 1100000018094512)
+    ob_golden["body"]["OrderBookDetail"][0]["DisClosedQty"] = 3
+    ob_golden["body"]["OrderBookDetail"][0]["TradedQty"] = 4
+    ob_golden["body"]["OrderBookDetail"][0]["OrderStatus"] = "Partially Executed"
+
+    specs = build_default_5paisa_specs()
+    place_bodies: list[dict[str, object]] = []
+    modify_bodies: list[dict[str, object]] = []
+    cancel_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal cancel_calls
+        payload = json.loads(req.content.decode("utf-8"))
+        if req.url.path.endswith("/V1/PlaceOrderRequest"):
+            place_bodies.append(payload["body"])
+            return httpx.Response(200, json=load_golden("place_order_v1.json"))
+        if req.url.path.endswith("/V3/OrderStatus"):
+            return httpx.Response(200, json={"head": {"status": "0"}, "body": {"Status": 0}})
+        if req.url.path.endswith("/V4/OrderBook"):
+            return httpx.Response(200, json=ob_golden)
+        if req.url.path.endswith("/V1/ModifyOrderRequest"):
+            modify_bodies.append(payload["body"])
+            return httpx.Response(200, json=fixtures["modify_order_success"])
+        if req.url.path.endswith("/V1/CancelOrderRequest"):
+            cancel_calls += 1
+            return httpx.Response(200, json=fixtures["cancel_order_success"])
+        return httpx.Response(404)
+
+    feed = make_mock_5paisa_feed(handler)
+    writer = FivePaisaDirectWriteProvider(feed, route="5PAISA___STK", spec_resolver=specs.get)
+    try:
+        # 1. String "false" in is_intraday / is_mtf must parse to False (NOT bool("false") == True)
+        out_p = writer.send_single_write(
+            make_write_grant(intent_id="i-p1", client_order_id="5PDUP01"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:2885",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("2950.00"),
+                client_order_id="5PDUP01",
+                venue_extensions={"is_intraday": "false", "is_mtf": "0"},
+            ),
+        )
+        assert out_p.status == WriteStatus.SENT
+        assert place_bodies[-1]["IsIntraday"] is False
+        assert place_bodies[-1]["isMTF"] is False
+
+        # 2. Duplicate active client_order_id is rejected pre-wire
+        dup_out = writer.send_single_write(
+            make_write_grant(intent_id="i-dup", client_order_id="5PDUP01"),
+            "place_order",
+            OrderRequest(
+                symbol="N:C:2885",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                client_order_id="5PDUP01",
+            ),
+        )
+        assert dup_out.status == WriteStatus.DEFINITE_REJECT
+        assert dup_out.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+        assert len(place_bodies) == 1
+
+        # 3. Cross-symbol amend on tracked order rejected pre-wire
+        cross_out = writer.send_single_write(
+            make_write_grant(intent_id="i-cross", client_order_id="5PDUP01"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:1660",
+                client_order_id="5PDUP01",
+                new_quantity=Decimal("12"),
+                quantity_unit="shares",
+            ),
+        )
+        assert cross_out.status == WriteStatus.DEFINITE_REJECT
+        assert cross_out.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        # 4. Amending limit price on STOP_MARKET order rejected pre-wire
+        sm_px_out = writer.send_single_write(
+            make_write_grant(intent_id="i-sm-px"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:2885",
+                order_id="1100000018094512",
+                client_order_id="5PDUP01",
+                new_price=Decimal("2955.00"),
+            ),
+        )
+        assert sm_px_out.status == WriteStatus.DEFINITE_REJECT
+        assert sm_px_out.error_code == "5P_MARKET_ORDER_PRICE_AMEND"
+
+        # 5. Amending untracked V4/OrderBook order 88703555 below TradedQty=4 rejected pre-wire
+        below_fill = writer.send_single_write(
+            make_write_grant(intent_id="i-below-fill"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:2885",
+                order_id="88703555",
+                new_quantity=Decimal("3"),
+                quantity_unit="shares",
+            ),
+        )
+        assert below_fill.status == WriteStatus.DEFINITE_REJECT
+        assert below_fill.error_code == "5P_QTY_BELOW_FILLED"
+
+        # 6. Amending untracked V4/OrderBook order 88703555 preserves DisClosedQty=3!
+        amend_ob = writer.send_single_write(
+            make_write_grant(intent_id="i-ob-dis"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="N:C:2885",
+                order_id="88703555",
+                new_quantity=Decimal("8"),
+                quantity_unit="shares",
+            ),
+        )
+        assert amend_ob.status == WriteStatus.SENT
+        assert modify_bodies[-1]["DisQty"] == 3
+        assert modify_bodies[-1]["Qty"] == 8
+        assert amend_ob.order is not None
+        assert amend_ob.order.status == OrderLifecycleStatus.PARTIALLY_FILLED
+
+        # 7. Canceling remote terminal order (88703556 "Fully Executed") rejected pre-wire
+        term_cancel = writer.send_single_write(
+            make_write_grant(intent_id="i-term-cancel"),
+            "cancel_order",
+            CancelOrderRequest(symbol="N:C:1660", order_id="88703556"),
+        )
+        assert term_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert term_cancel.error_code == "ORDER_ALREADY_TERMINAL"
+        assert cancel_calls == 0
+    finally:
+        feed.disconnect()

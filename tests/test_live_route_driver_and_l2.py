@@ -565,11 +565,7 @@ def test_numeric_fill_cursor_pagination_and_no_reliance_2885_fallback() -> None:
         assert fills2 == ()
         assert cur2 == cur
 
-        # Malformed ScripCode=0 row is skipped instead of fabricating RELIANCE N:C:2885
-        open_ords = drv.fetch_open_orders("59999999")
-        assert [o.symbol for o in open_ords] == ["N:C:1660"]
-
-        # Place order with strategy_id, then resolve via get_order V4/OrderBook fallback
+        # Place order with strategy_id, then verify open_orders & get_order resolution
         placed = drv.send_single_write(
             _driver_grant(drv, intent_id="bhs08-1", client_order_id="5PTAG999"),
             "place_order",
@@ -585,6 +581,12 @@ def test_numeric_fill_cursor_pagination_and_no_reliance_2885_fallback() -> None:
             ),
         )
         assert placed.status == WriteStatus.SENT
+
+        # Malformed ScripCode=0 row is skipped instead of fabricating RELIANCE N:C:2885
+        open_ords = drv.fetch_open_orders("59999999")
+        assert [o.symbol for o in open_ords] == ["N:C:1660"]
+        assert open_ords[0].strategy_id == "strat-alpha"
+
         resolved = drv.get_order("59999999", "N:C:1660", order_id="88709999")
         assert resolved is not None
         assert resolved.order_id == "11009999"

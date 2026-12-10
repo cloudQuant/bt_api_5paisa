@@ -68,6 +68,8 @@ from bt_api_5paisa.feeds.stock import FivePaisaRequestDataStock
 from bt_api_5paisa.normalization import (
     derive_5paisa_remote_order_id,
     parse_5paisa_timestamp_utc,
+    parse_strict_bool,
+    parse_strict_int,
     resolve_order_quantity_shares,
     to_decimal,
     validate_5paisa_quantity_unit,
@@ -92,6 +94,14 @@ _ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
         OrderLifecycleStatus.PARTIALLY_FILLED,
     }
 )
+_TERMINAL_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
+    {
+        OrderLifecycleStatus.FILLED,
+        OrderLifecycleStatus.CANCELED,
+        OrderLifecycleStatus.REJECTED,
+        OrderLifecycleStatus.EXPIRED,
+    }
+)
 _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
     {
         "place_order",
@@ -109,6 +119,14 @@ def _clean_oid(raw: object) -> str | None:
     if not text or text in {"0", "null", "None"}:
         return None
     return text
+
+
+def _extract_disclosed_qty_int(row: Mapping[str, Any]) -> int:
+    """Read disclosed qty across `DisQty` (Place/Modify) and `DisClosedQty` (`V4/OrderBook`)."""
+    raw_dis = (
+        row.get("DisQty") if row.get("DisQty") not in (None, "") else row.get("DisClosedQty", 0)
+    )
+    return max(0, int(to_decimal(raw_dis, "0")))
 
 
 def map_5paisa_lifecycle_status(
@@ -305,7 +323,7 @@ def project_5paisa_order_snapshot(
     )
     if eff_sl > Decimal("0"):
         extensions["stop_loss_price"] = str(eff_sl)
-    row_dis = int(to_decimal(row.get("DisQty", 0), "0"))
+    row_dis = _extract_disclosed_qty_int(row)
     eff_dis = (
         row_dis
         if row_dis > 0
@@ -490,6 +508,46 @@ class FivePaisaDirectWriteProvider:
             return None
         return found
 
+    def _extract_remote_row_symbol(self, remote_row: Mapping[str, Any]) -> str | None:
+        if not remote_row:
+            return None
+        r_exch = str(remote_row.get("Exch") or remote_row.get("Exchange") or "").strip().upper()
+        r_type = (
+            str(remote_row.get("ExchType") or remote_row.get("ExchangeType") or "").strip().upper()
+        )
+        r_code_dec = to_decimal(remote_row.get("ScripCode", 0), "0")
+        if (
+            r_exch
+            and r_type
+            and r_code_dec > Decimal("0")
+            and r_code_dec == r_code_dec.to_integral_value()
+        ):
+            with contextlib.suppress(ContractError):
+                return self._codec.to_canonical_symbol(f"{r_exch}:{r_type}:{int(r_code_dec)}")
+        return None
+
+    @staticmethod
+    def _extract_remote_row_status(
+        remote_row: Mapping[str, Any],
+    ) -> OrderLifecycleStatus | None:
+        if not remote_row:
+            return None
+        raw_st = (
+            remote_row.get("OrderStatus")
+            if remote_row.get("OrderStatus") is not None
+            else remote_row.get("Status")
+        )
+        if raw_st in (None, ""):
+            return None
+        orig_qty = to_decimal(remote_row.get("Qty", remote_row.get("OrderQty", 0)), "0")
+        filled_qty = to_decimal(remote_row.get("TradedQty", 0), "0")
+        return map_5paisa_lifecycle_status(
+            raw_st,
+            filled_qty=filled_qty,
+            orig_qty=orig_qty,
+            is_place_ack=False,
+        )
+
     def _record_tracked_order(
         self,
         *,
@@ -655,7 +713,6 @@ class FivePaisaDirectWriteProvider:
                             return r_eoid, r
 
         # 3. Accept an external direct ExchOrderID not previously tracked as BrokerOrderID
-        #    and order wasn't previously tracked as a `BrokerOrderID`-only pending ack, accept it.
         if clean_oid and (
             prior is None or prior.venue_extensions.get("broker_order_id") != clean_oid
         ):
@@ -899,7 +956,7 @@ class FivePaisaDirectWriteProvider:
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         try:
             shares_int = resolve_order_quantity_shares(request, spec)
-            coid = request.client_order_id or native_id.client_order_id
+            coid = (request.client_order_id or native_id.client_order_id).strip()
             explicit_roid = (
                 str(ext.get("remote_order_id")).strip()
                 if ext.get("remote_order_id") is not None
@@ -909,11 +966,27 @@ class FivePaisaDirectWriteProvider:
         except ContractError as exc:
             return self._reject(grant, native_id, "5P_INVALID_QUANTITY_OR_TAG", exc)
 
-        raw_ext_sl = (
-            to_decimal(ext["stop_loss_price"], default=None)
-            if ext.get("stop_loss_price") is not None
-            else None
-        )
+        if coid:
+            existing = self.lookup_tracked_order(
+                client_order_id=coid,
+                account_id=native_id.account_id,
+            )
+            if existing is not None and existing.status in _ACTIVE_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "DUPLICATE_CLIENT_ORDER_ID",
+                    f"Active order already tracked for client_order_id={coid!r}",
+                )
+
+        try:
+            raw_ext_sl = (
+                to_decimal(ext["stop_loss_price"], default=None)
+                if ext.get("stop_loss_price") is not None
+                else None
+            )
+        except ContractError as exc:
+            return self._reject(grant, native_id, "5P_INVALID_STOP_PRICE", exc)
         cand_sl = request.stop_price if request.stop_price is not None else raw_ext_sl
         px_err = self._validate_price_against_spec(request.price, cand_sl, spec)
         if px_err is not None:
@@ -937,6 +1010,13 @@ class FivePaisaDirectWriteProvider:
                 )
             wire_px = request.price
         elif request.order_type == OrderType.STOP_MARKET:
+            if request.price is not None and request.price > Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_MARKET_ORDER_HAS_PRICE",
+                    "STOP_MARKET order must not specify a positive limit price",
+                )
             sl_px = cand_sl if cand_sl is not None else Decimal("0")
             if sl_px <= Decimal("0"):
                 return self._reject(
@@ -947,6 +1027,13 @@ class FivePaisaDirectWriteProvider:
                 )
             wire_px = Decimal("0")
         elif request.order_type == OrderType.MARKET:
+            if request.price is not None and request.price > Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_MARKET_ORDER_HAS_PRICE",
+                    "MARKET order must not specify a positive limit price",
+                )
             wire_px = Decimal("0")
             sl_px = Decimal("0")
         else:
@@ -962,14 +1049,29 @@ class FivePaisaDirectWriteProvider:
 
         validity = "3" if request.time_in_force == TimeInForce.IOC else "0"
         prod_type = str(ext.get("product_type") or "").strip().upper()
-        is_intraday = (
-            bool(ext["is_intraday"])
-            if "is_intraday" in ext
-            else (prod_type not in {"DELIVERY", "CNC", "D"})
-        )
-        is_mtf = bool(ext.get("is_mtf", False))
+        try:
+            is_intraday = (
+                parse_strict_bool(ext["is_intraday"], field_name="is_intraday")
+                if "is_intraday" in ext
+                else (prod_type not in {"DELIVERY", "CNC", "D"})
+            )
+            is_mtf = (
+                parse_strict_bool(ext["is_mtf"], field_name="is_mtf") if "is_mtf" in ext else False
+            )
+            dis_placed = (
+                parse_strict_int(ext["disclosed_quantity"], field_name="disclosed_quantity")
+                if ext.get("disclosed_quantity") is not None
+                else 0
+            )
+            algo_id = (
+                parse_strict_int(ext["algo_id"], field_name="algo_id")
+                if ext.get("algo_id") is not None
+                else None
+            )
+        except ContractError as exc:
+            return self._reject(grant, native_id, "5P_INVALID_INPUT", exc)
+
         ah_placed = "Y" if str(ext.get("ah_placed") or "N").strip().upper() == "Y" else "N"
-        algo_id = int(ext["algo_id"]) if ext.get("algo_id") is not None else None
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -982,7 +1084,7 @@ class FivePaisaDirectWriteProvider:
                     is_intraday=is_intraday,
                     is_mtf=is_mtf,
                     order_validity=validity,
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    disclosed_quantity=dis_placed,
                     ah_placed=ah_placed,
                     remote_order_id=remote_oid,
                     scrip_data=str(ext.get("scrip_data") or ""),
@@ -1026,7 +1128,6 @@ class FivePaisaDirectWriteProvider:
             )
 
         # CRITICAL: Order status at PlaceOrderRequest ack is SUBMITTED, NEVER fake FILLED!
-        dis_placed = int(ext.get("disclosed_quantity", 0))
         snap = project_5paisa_order_snapshot(
             payload,
             route=self.route,
@@ -1083,26 +1184,49 @@ class FivePaisaDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and canon_sym != prior.symbol:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+            )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ALREADY_TERMINAL",
+                f"Cannot amend order in terminal status {prior.status.value}",
+            )
+
         exch_oid, remote_row = self._resolve_exch_order_id_remote(
             symbol=canon_sym,
             order_id=request.order_id,
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        remote_sym = self._extract_remote_row_symbol(remote_row)
+        if remote_sym is not None and remote_sym != canon_sym:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Amend symbol {canon_sym!r} != remote order symbol {remote_sym!r}",
+            )
+        remote_status = self._extract_remote_row_status(remote_row)
+        if remote_status is not None and remote_status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ALREADY_TERMINAL",
+                f"Cannot amend remote order in terminal status {remote_status.value}",
+            )
         if exch_oid is None:
             return self._reject(
                 grant,
                 native_id,
                 "5P_EXCH_ORDER_ID_UNAVAILABLE",
                 "5paisa ModifyOrderRequest requires a confirmed non-zero ExchOrderID",
-            )
-
-        if request.new_price is not None and request.new_price <= Decimal("0"):
-            return self._reject(
-                grant,
-                native_id,
-                "5P_INVALID_PRICE",
-                f"Amended limit price must be > 0, got {request.new_price}",
             )
 
         eff_otype = (
@@ -1112,25 +1236,42 @@ class FivePaisaDirectWriteProvider:
                 _detect_order_type(remote_row, OrderType.LIMIT) if remote_row else OrderType.LIMIT
             )
         )
+        if request.new_price is not None:
+            if request.new_price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_INVALID_PRICE",
+                    f"Amended limit price must be > 0, got {request.new_price}",
+                )
+            if eff_otype in {OrderType.MARKET, OrderType.STOP_MARKET}:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_MARKET_ORDER_PRICE_AMEND",
+                    f"Cannot amend limit price on {eff_otype.value} order",
+                )
+
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
-        eff_price = (
-            request.new_price
-            if request.new_price is not None
-            else (
-                prior.price
-                if prior is not None and prior.price is not None
-                else to_decimal(remote_row.get("Rate", remote_row.get("OrderRate", 0)), "0")
+        if eff_otype in {OrderType.MARKET, OrderType.STOP_MARKET}:
+            eff_price: Decimal | None = None
+        else:
+            eff_price = (
+                request.new_price
+                if request.new_price is not None
+                else (
+                    prior.price
+                    if prior is not None and prior.price is not None
+                    else to_decimal(remote_row.get("Rate", remote_row.get("OrderRate", 0)), "0")
+                )
             )
-        )
-        if eff_otype in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
-            eff_price is None or eff_price <= Decimal("0")
-        ):
-            return self._reject(
-                grant,
-                native_id,
-                "5P_MISSING_LIMIT_PRICE",
-                f"{eff_otype.value} amend requires a positive limit price",
-            )
+            if eff_price is None or eff_price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "5P_MISSING_LIMIT_PRICE",
+                    f"{eff_otype.value} amend requires a positive limit price",
+                )
 
         eff_qty = (
             request.new_quantity
@@ -1169,6 +1310,27 @@ class FivePaisaDirectWriteProvider:
                 )
             shares_int = int(eff_qty)
 
+        prior_filled_shares = Decimal("0")
+        if prior is not None and prior.filled_quantity > Decimal("0"):
+            prior_filled_shares = (
+                prior.filled_quantity * lot_size
+                if prior.quantity_unit == "lots"
+                else prior.filled_quantity
+            )
+        remote_filled_shares = (
+            to_decimal(remote_row.get("TradedQty"), "0")
+            if remote_row.get("TradedQty") not in (None, "")
+            else Decimal("0")
+        )
+        filled_shares = max(prior_filled_shares, remote_filled_shares)
+        if Decimal(shares_int) < filled_shares:
+            return self._reject(
+                grant,
+                native_id,
+                "5P_QTY_BELOW_FILLED",
+                f"Amended Qty ({shares_int}) cannot be less than filled quantity ({filled_shares})",
+            )
+
         ext = request.venue_extensions
         if ext.get("new_stop_loss_price") is not None:
             try:
@@ -1195,7 +1357,12 @@ class FivePaisaDirectWriteProvider:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
         if ext.get("new_disclosed_quantity") is not None:
-            dis_qty = int(ext["new_disclosed_quantity"])
+            try:
+                dis_qty = parse_strict_int(
+                    ext["new_disclosed_quantity"], field_name="new_disclosed_quantity"
+                )
+            except ContractError as exc:
+                return self._reject(grant, native_id, "5P_INVALID_DISCLOSED_QTY", exc)
             if dis_qty < 0 or dis_qty > shares_int:
                 return self._reject(
                     grant,
@@ -1206,7 +1373,7 @@ class FivePaisaDirectWriteProvider:
         elif prior is not None and prior.venue_extensions.get("disclosed_quantity"):
             dis_qty = min(shares_int, int(prior.venue_extensions["disclosed_quantity"]))
         else:
-            dis_qty = min(shares_int, max(0, int(to_decimal(remote_row.get("DisQty", 0), "0"))))
+            dis_qty = min(shares_int, _extract_disclosed_qty_int(remote_row))
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1263,6 +1430,20 @@ class FivePaisaDirectWriteProvider:
                 exch_oid, broker_order_id=broker_oid, remote_order_id=remote_oid
             )
         )
+        eff_filled_out = (
+            prior.filled_quantity
+            if prior is not None
+            else (filled_shares / lot_size if q_unit == "lots" else filled_shares)
+        )
+        next_status = (
+            OrderLifecycleStatus.PARTIALLY_FILLED
+            if filled_shares > Decimal("0") and Decimal(shares_int) > filled_shares
+            else (
+                OrderLifecycleStatus.FILLED
+                if filled_shares > Decimal("0") and Decimal(shares_int) == filled_shares
+                else OrderLifecycleStatus.OPEN
+            )
+        )
         snap = project_5paisa_order_snapshot(
             payload,
             route=self.route,
@@ -1279,10 +1460,10 @@ class FivePaisaDirectWriteProvider:
             fallback_price=eff_price,
             fallback_stop_loss_price=sl_px if sl_px > Decimal("0") else None,
             fallback_disclosed_qty=dis_qty if dis_qty > 0 else None,
-            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_filled_qty=eff_filled_out,
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
-            force_status=OrderLifecycleStatus.OPEN,
+            force_status=next_status,
         )
         self._record_tracked_order(
             primary_oid=exch_oid,
@@ -1325,6 +1506,13 @@ class FivePaisaDirectWriteProvider:
                     "ORDER_SYMBOL_MISMATCH",
                     f"Cancel symbol {req_canon!r} != tracked order symbol {prior.symbol!r}",
                 )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ALREADY_TERMINAL",
+                f"Cannot cancel order in terminal status {prior.status.value}",
+            )
 
         exch_oid, remote_row = self._resolve_exch_order_id_remote(
             symbol=req_canon or request.symbol,
@@ -1332,6 +1520,22 @@ class FivePaisaDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        remote_sym = self._extract_remote_row_symbol(remote_row)
+        if req_canon is not None and remote_sym is not None and req_canon != remote_sym:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Cancel symbol {req_canon!r} != remote order symbol {remote_sym!r}",
+            )
+        remote_status = self._extract_remote_row_status(remote_row)
+        if remote_status is not None and remote_status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ALREADY_TERMINAL",
+                f"Cannot cancel remote order in terminal status {remote_status.value}",
+            )
         if exch_oid is None:
             return self._reject(
                 grant,
@@ -1340,18 +1544,7 @@ class FivePaisaDirectWriteProvider:
                 "5paisa CancelOrderRequest requires a confirmed non-zero ExchOrderID",
             )
 
-        sym_fb: str | None = prior.symbol if prior is not None else req_canon
-        if sym_fb is None and remote_row:
-            r_exch = str(remote_row.get("Exch") or remote_row.get("Exchange") or "").strip().upper()
-            r_type = (
-                str(remote_row.get("ExchType") or remote_row.get("ExchangeType") or "")
-                .strip()
-                .upper()
-            )
-            r_code = int(to_decimal(remote_row.get("ScripCode", 0), "0"))
-            if r_exch and r_type and r_code > 0:
-                with contextlib.suppress(ContractError):
-                    sym_fb = self._codec.to_canonical_symbol(f"{r_exch}:{r_type}:{r_code}")
+        sym_fb: str | None = prior.symbol if prior is not None else (req_canon or remote_sym)
         if sym_fb is None:
             return self._reject(
                 grant,
