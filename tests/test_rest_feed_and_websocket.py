@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from bt_api_base.contracts.errors import CapabilityNotSupportedError
+from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
 from bt_api_base.contracts.models import (
     OrderBookSnapshot,
     OrderLifecycleStatus,
@@ -76,6 +76,18 @@ def test_rest_feed_wcf_and_v2_historical_endpoints() -> None:
 
         with pytest.raises(CapabilityNotSupportedError):
             feed.cancel_all()
+
+        # BHS-01: ScripMaster segment allowlist & historical date range validation
+        with pytest.raises(ContractError):
+            feed.fetch_public_scrip_master("unknown_segment")
+        with pytest.raises(ContractError):
+            feed.fetch_public_scrip_master("All?extra=1")
+        with pytest.raises(ContractError):
+            feed.get_historical_candles(
+                "N:C:2885", "15m", from_date="2026-02-10", to_date="2026-02-01"
+            )
+        with pytest.raises(ContractError):
+            feed.get_historical_candles("N:C:2885", "15m", from_date="2026-99-99")
     finally:
         feed.disconnect()
 

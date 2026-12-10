@@ -120,7 +120,18 @@ def validate_5paisa_environment_url(
     parts = urlsplit(cleaned)
     scheme = (parts.scheme or "").lower()
     host = (parts.hostname or "").lower()
-    if scheme not in {"https", "wss"} or not host or parts.username or parts.password:
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ContractError(f"[5PAISA] Invalid port in {label} URL: {url!r}") from exc
+    if (
+        scheme not in {"https", "wss"}
+        or not host
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
         raise ContractError(f"[5PAISA] Invalid TLS {label} URL: {url!r}")
 
     is_mock_host = host.endswith(f".{_MOCK_DOMAIN}") or host == _MOCK_DOMAIN
@@ -131,8 +142,15 @@ def validate_5paisa_environment_url(
             raise ContractError(
                 f"[5PAISA] Environment 'paper' refuses non-mock {label} host {host!r}"
             )
-    elif is_mock_host:
-        raise ContractError(f"[5PAISA] Environment 'live' refuses paper mock {label} host {host!r}")
+    else:
+        if is_mock_host or not is_live_host:
+            raise ContractError(
+                f"[5PAISA] Environment 'live' refuses untrusted non-5paisa {label} host {host!r}"
+            )
+        if port not in (None, 443):
+            raise ContractError(
+                f"[5PAISA] Environment 'live' refuses non-443 port {port} in {label}"
+            )
     return cleaned
 
 

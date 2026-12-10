@@ -19,7 +19,7 @@ Implements all verified official 5paisa Xstream REST endpoints with zero hardcod
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -52,6 +52,21 @@ from bt_api_5paisa.symbol_codec import parse_5paisa_symbol
 __all__ = [
     "FivePaisaRequestDataStock",
 ]
+
+
+def _parse_strict_iso_date(raw_value: str, *, field_name: str) -> date:
+    cleaned = validate_no_control_chars(raw_value.strip(), field_name=field_name)
+    date_token = cleaned.split("T")[0].split(" ")[0] if len(cleaned) >= 10 else cleaned
+    if len(date_token) != 10:
+        raise ContractError(
+            f"[5PAISA] Historical {field_name} must be YYYY-MM-DD, got {raw_value!r}"
+        )
+    try:
+        return datetime.strptime(date_token, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ContractError(
+            f"[5PAISA] Historical {field_name} must be YYYY-MM-DD, got {raw_value!r}"
+        ) from exc
 
 
 def _extract_body_list(raw: Any, *keys: str) -> list[Mapping[str, Any]]:
@@ -289,23 +304,41 @@ class FivePaisaRequestDataStock(FivePaisaRequestData):
 
         if isinstance(to_date, datetime):
             end_str = format_5paisa_date_ist(to_date)
+            end_day = datetime.strptime(end_str, "%Y-%m-%d").date()
             end_ref = to_date if to_date.tzinfo else to_date.replace(tzinfo=UTC)
+        elif isinstance(to_date, date):
+            end_day = to_date
+            end_str = end_day.strftime("%Y-%m-%d")
+            end_ref = datetime(end_day.year, end_day.month, end_day.day, tzinfo=UTC)
         elif isinstance(to_date, str) and to_date.strip():
-            end_str = validate_no_control_chars(to_date.strip()[:10], field_name="end")
-            end_ref = now_utc
+            end_day = _parse_strict_iso_date(to_date, field_name="end")
+            end_str = end_day.strftime("%Y-%m-%d")
+            end_ref = datetime(end_day.year, end_day.month, end_day.day, tzinfo=UTC)
         else:
             end_str = format_5paisa_date_ist(now_utc)
+            end_day = datetime.strptime(end_str, "%Y-%m-%d").date()
             end_ref = now_utc
 
         if isinstance(from_date, datetime):
             from_str = format_5paisa_date_ist(from_date)
+            from_day = datetime.strptime(from_str, "%Y-%m-%d").date()
+        elif isinstance(from_date, date):
+            from_day = from_date
+            from_str = from_day.strftime("%Y-%m-%d")
         elif isinstance(from_date, str) and from_date.strip():
-            from_str = validate_no_control_chars(from_date.strip()[:10], field_name="from")
+            from_day = _parse_strict_iso_date(from_date, field_name="from")
+            from_str = from_day.strftime("%Y-%m-%d")
         else:
             needed_sec = max(bar_sec * max(int(count), 1) * 4, 86400 * 5)
             span_days = min(max_days, max(1, int(needed_sec // 86400) + 1))
             start_dt = end_ref - timedelta(days=span_days)
             from_str = format_5paisa_date_ist(start_dt)
+            from_day = datetime.strptime(from_str, "%Y-%m-%d").date()
+
+        if from_day > end_day:
+            raise ContractError(
+                f"[5PAISA] Historical from_date ({from_str}) must be <= to_date ({end_str})"
+            )
 
         path_params = {
             "exch": parsed.exch.lower(),

@@ -50,6 +50,23 @@ def test_environment_isolation_and_fail_closed_uat() -> None:
         resolve_5paisa_endpoint_profile(
             environment="live", custom_rest_url=FIVEPAISA_PAPER_MOCK_REST_BASE_URL
         )
+    # BHS-01: live mode must reject non-5paisa hosts, non-443 ports, and query parameters
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="live", custom_rest_url="https://other-broker.example"
+        )
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="live", custom_ws_url="wss://other-broker.example/stream"
+        )
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="live", custom_rest_url=f"{FIVEPAISA_LIVE_REST_BASE_URL}:8443"
+        )
+    with pytest.raises(ContractError):
+        resolve_5paisa_endpoint_profile(
+            environment="live", custom_rest_url=f"{FIVEPAISA_LIVE_REST_BASE_URL}?extra=1"
+        )
 
 
 def test_jwt_redirect_server_routing_and_2359_ist_expiry() -> None:

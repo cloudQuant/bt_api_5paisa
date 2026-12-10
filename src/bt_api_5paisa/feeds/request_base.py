@@ -35,7 +35,7 @@ from bt_api_base.adapter.transport import (
 )
 from bt_api_base.containers.requestdatas.request_data import RequestData
 from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
-from bt_api_base.error import UnifiedError
+from bt_api_base.error import UnifiedError, UnifiedRateLimitError
 from bt_api_base.exceptions import RequestFailedError
 from bt_api_base.feeds.capability import Capability
 from bt_api_base.feeds.feed import Feed
@@ -62,12 +62,28 @@ from bt_api_5paisa.endpoints import (
     FivePaisaEnvironment,
     resolve_5paisa_ws_base_url,
 )
-from bt_api_5paisa.errors import FivePaisaErrorTranslator, is_5paisa_payload_success
+from bt_api_5paisa.errors import (
+    FivePaisaErrorTranslator,
+    is_5paisa_payload_success,
+    redact_5paisa_sensitive_data,
+)
 from bt_api_5paisa.exchange_data import FivePaisaExchangeDataStock
 from bt_api_5paisa.instrument_rules import parse_5paisa_scrip_master_csv
 
+MAX_SCRIP_MASTER_CSV_BYTES = 64 * 1024 * 1024
+_CANONICAL_SCRIP_MASTER_SEGMENTS: dict[str, str] = {
+    "all": "All",
+    "nse_eq": "nse_eq",
+    "bse_eq": "bse_eq",
+    "nse_fo": "nse_fo",
+    "bse_fo": "bse_fo",
+    "mcx_fo": "mcx_fo",
+    "ncdex_fo": "ncdex_fo",
+}
+
 __all__ = [
     "FivePaisaRequestData",
+    "MAX_SCRIP_MASTER_CSV_BYTES",
     "WireEntryTracker",
     "build_default_5paisa_rate_limiter",
 ]
@@ -492,19 +508,45 @@ class FivePaisaRequestData(Feed, RestFeedMixin):
         """Download public `ScripMaster/segment/{segment}` CSV (no auth required)."""
         if self._is_closed:
             raise ContractError("[5PAISA] FivePaisaRequestData is already closed")
-        seg = validate_no_control_chars(str(segment or "All").strip(), field_name="segment")
+        raw_seg = validate_no_control_chars(str(segment or "All").strip(), field_name="segment")
+        seg = _CANONICAL_SCRIP_MASTER_SEGMENTS.get(raw_seg.lower())
+        if seg is None:
+            allowed = sorted(_CANONICAL_SCRIP_MASTER_SEGMENTS.values())
+            raise ContractError(
+                f"[5PAISA] Invalid ScripMaster segment {segment!r}; expected one of {allowed}"
+            )
+        rel_path = f"/VendorsAPI/Service1.svc/ScripMaster/segment/{seg}"
+        if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", rel_path):
+            raise UnifiedRateLimitError(
+                venue="5PAISA",
+                message=f"Local RateLimiter rejected GET {rel_path}",
+            )
         url = (
             self._profile.scrip_master_url
             if seg == "All"
-            else f"{self._profile.rest_base_url}/VendorsAPI/Service1.svc/ScripMaster/segment/{seg}"
+            else f"{self._profile.rest_base_url}{rel_path}"
         )
         client = self.http_engine._get_client()
-        resp = client.get(url, headers={"Accept": "text/csv,application/json,*/*"})
+        try:
+            resp = client.get(url, headers={"Accept": "text/csv,application/json,*/*"})
+        except Exception as exc:
+            safe_err = redact_5paisa_sensitive_data(str(exc), self._credential_binding)
+            raise RequestFailedError(venue="5PAISA", message=safe_err) from None
+        if resp.status_code == 429:
+            raise UnifiedRateLimitError(venue="5PAISA", response=resp.text)
         if resp.status_code >= 400:
             raise RequestFailedError(
                 venue="5PAISA",
                 status_code=resp.status_code,
                 message=f"GET ScripMaster/segment/{seg} failed with HTTP {resp.status_code}",
+            )
+        if len(resp.content) > MAX_SCRIP_MASTER_CSV_BYTES:
+            raise RequestFailedError(
+                venue="5PAISA",
+                message=(
+                    f"ScripMaster/segment/{seg} payload ({len(resp.content)} bytes) "
+                    f"exceeds {MAX_SCRIP_MASTER_CSV_BYTES}-byte safety limit"
+                ),
             )
         return parse_5paisa_scrip_master_csv(resp.text)
 
